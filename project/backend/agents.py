@@ -1,6 +1,7 @@
 import time
 
 from kb.retriever import retrieve
+from safety_checks import check_interval, check_weather
 
 KB_QUERY = {
     "weather": "风速 降水 高处作业 清洗窗口 天气",
@@ -342,11 +343,15 @@ def apply_partial(m: dict, config: dict) -> dict:
     }
     # P0-6 修复：按最终经济结果生成 action/window/economics_ok/reason，
     # 保证决策字段一致（不再出现 action=clean 但 window=None/economics_ok=False）
-    # P0-D 修复：分区清洗不得绕过最小清洗间隔约束（Safety interval 否决依据），
-    # weather_block 与 interval_block 任一存在时分区清洗同样不可执行
+    # P0-D/P0.1 修复：分区清洗不得绕过安全约束。不信任派生布尔标志，
+    # 直接用 soiling.days 与天气原始数值做确定性校验（缺失/非法按不安全处理）
     weather_block = bool(m["decision"].get("weather_block"))
     interval_block = bool(m["decision"].get("interval_block"))
-    if net > 0 and not weather_block and not interval_block:
+    weather_check = check_weather(m, config)
+    interval_check = check_interval(m, config)
+    weather_unsafe = weather_block or weather_check["violate"]
+    interval_unsafe = interval_block or interval_check["violate"]
+    if net > 0 and not weather_unsafe and not interval_unsafe:
         action = "clean"
         window = m["weather"].get("best_date")
         reason = (
@@ -356,9 +361,9 @@ def apply_partial(m: dict, config: dict) -> dict:
     else:
         action = m["decision"]["action"]
         window = m["decision"].get("window")
-        if weather_block:
+        if weather_unsafe:
             reason = "天气窗口不满足，分区清洗同样不可执行，建议等待安全窗口"
-        elif interval_block:
+        elif interval_unsafe:
             reason = (
                 f"距上次清洗不足最小间隔（{m['decision'].get('min_clean_interval_days')} 天），"
                 "分区清洗同样受最小清洗间隔约束，建议间隔满足后再评估"

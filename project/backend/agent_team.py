@@ -13,6 +13,7 @@ import json
 import time
 
 import llm
+from safety_checks import evaluate_safety
 
 AGENT_TEAM_META = {
     "weather": {"name": "Weather Agent", "goal": "获取并分析天气、降雨、风速与辐照，说明数据时间与来源"},
@@ -318,26 +319,18 @@ def run_safety_agent(metrics: dict, config: dict) -> dict:
     sources = _sources_of(metrics)
     quality = (metrics.get("data_quality") or {}).get("overall_quality")
 
-    veto_type = None
-    veto_reason = ""
-    rain_blocked = (w.get("rain_next48") or 0) >= safety["rain_limit_mm"]
-    wind_blocked = (w.get("wind_max") or 0) >= safety["wind_limit_ms"]
-    interval_blocked = bool(d.get("interval_block"))
-    simulated_present = _simulated_present(sources)
-    # P0-5 修复：数据质量否决优先级最高（数据不足 > 天气 > 间隔）；
-    # P0-4 修复：live 模式下检查关键源是否含模拟记录，而非仅看整体 quality
-    if config.get("scenario") == "live" and (quality in ("demo", "fallback") or simulated_present):
-        veto_type = "data_quality"
-        veto_reason = "live 模式下关键数据源含模拟记录，不基于模拟数据执行真实决策"
-    elif rain_blocked or wind_blocked:
-        veto_type = "weather"
-        veto_reason = f"降水 {w['rain_next48']}mm ≥ {safety['rain_limit_mm']} 或风速 {w['wind_max']}m/s ≥ {safety['wind_limit_ms']}（用户配置阈值）"
-    elif interval_blocked:
-        veto_type = "interval"
-        veto_reason = f"距上次清洗 {metrics['soiling'].get('days')} 天 < 最小间隔 {d.get('min_clean_interval_days')} 天"
+    # P0.1：安全判定改为基于原始数值/配置的确定性独立校验（evaluate_safety），
+    # 不再信任上游派生的 interval_block / weather_block 布尔标志，避免单点标志失效绕过。
+    verdict = evaluate_safety(metrics, config)
+    veto_type = verdict["veto_type"]
+    weather_check = verdict["weather"]
+    interval_check = verdict["interval"]
+    rain_blocked = bool(weather_check.get("exceed_rain"))
+    wind_blocked = bool(weather_check.get("exceed_wind"))
+    interval_blocked = bool(interval_check.get("violate"))
 
     if veto_type:
-        conclusion = f"否决清洗执行：{veto_reason}。安全约束优先级高于经济收益。"
+        conclusion = f"否决清洗执行：{verdict['reason']}。安全约束优先级高于经济收益。"
         recommendation = "veto"
         margin = 0.8
     else:
@@ -353,7 +346,7 @@ def run_safety_agent(metrics: dict, config: dict) -> dict:
     evidence = [
         _ev("wind_max", w.get("wind_max"), safety["wind_limit_ms"], "m/s", "exceed" if wind_blocked else "within"),
         _ev("rain_next48", w.get("rain_next48"), safety["rain_limit_mm"], "mm", "exceed" if rain_blocked else "within"),
-        _ev("days_since_clean", metrics["soiling"].get("days"), d.get("min_clean_interval_days"), "天", "below" if interval_blocked else "within"),
+        _ev("days_since_clean", metrics["soiling"].get("days"), (config.get("soiling") or {}).get("min_clean_interval_days"), "天", "below" if interval_blocked else "within"),
     ]
     return _result(
         "safety",
@@ -364,7 +357,13 @@ def run_safety_agent(metrics: dict, config: dict) -> dict:
         uncertainties=["预报风速为日最大值口径，阵风瞬时超限风险未单独建模"],
         recommendation=recommendation,
         confidence=round(min(0.99, 0.6 + 0.4 * min(1.0, margin)), 2),
-        inputs_read={"weather": {"wind_max": w.get("wind_max"), "rain_next48": w.get("rain_next48")}, "decision": {"interval_block": interval_blocked}, "safety_config": dict(safety)},
+        inputs_read={
+            "weather": {"wind_max": w.get("wind_max"), "rain_next48": w.get("rain_next48")},
+            "decision": {"interval_block": interval_blocked},
+            "interval_check": interval_check,
+            "weather_check": {"violate": weather_check.get("violate"), "data_ok": weather_check.get("data_ok")},
+            "safety_config": dict(safety),
+        },
         veto_type=veto_type,
     )
 
@@ -685,84 +684,154 @@ def finalize_decision(
     veto_applied: bool = False,
     llm_enhanced: bool = False,
     decision_trace: list | None = None,
+    first_round_action: str | None = None,
+    revision_attempted: bool = False,
 ) -> dict:
-    """唯一最终决策出口：任何轮次产出的决策必须在此收口。
+    """唯一最终决策出口（决赛终审关卡，P0.1 审计状态修正版）。
 
-    优先级（从高到低）：
-    1. Safety 否决：weather→defer、interval→hold、data_quality→insufficient_data，
-       第一轮已否决的直接继承；否则基于最新 metrics 复查，任何轮次不得翻案；
-    2. Critic 高危 reject：clean 必须降级为 hold（对修订后的 metrics 重跑规则审查，
-       第二轮修订不得绕过第一轮的高危审查结论）；
-    3. 第二轮修订决策 / 第一轮规则决策。
+    优先级（从高到低）：Safety 否决 > Critic 高危 reject > 第二轮修订 > 规则决策。
 
-    最终把终审动作写回 metrics["decision"]["action"]，并同步
-    metrics["agent_execution"]["final_action"]，保证 Agent 结论与最终业务数据一致：
-    final 事件、agent_decision 事件、decision_snapshot、agent_execution 四处同值。
+    P0.1 审计要求：
+    - 无论当前 action 是 clean / hold / defer，都重新识别第一轮 Safety 否决与 Critic 高危状态；
+      绝不能因为「action 已经是 hold」就认定「Critic 审查通过」。
+    - 多次调用幂等：结构化保留历史阻断原因，不把历史阻断重记为通过，也不重复追加。
+    - 明确区分「历史阻断」「当前检查」「最终决策状态」。
     """
     d = metrics.get("decision") or {}
-    action = d.get("action", "hold")
+    ae = metrics.get("agent_execution") or {}
+    current_action = d.get("action", "hold")
+    first_round_action = first_round_action or ae.get("first_round_action") or current_action
 
-    gate_reasons: list[str] = []
+    def _rank(a: str) -> int:
+        return _CONSERVATIVE_RANK.get(a, 3)
+
+    def _dedup(seq):
+        out = []
+        for item in seq:
+            if item and item not in out:
+                out.append(item)
+        return out
+
+    # 继承上一次终审的结构化记录（幂等：保留历史阻断、不重复追加）
+    prev = ae.get("final_gate") if isinstance(ae.get("final_gate"), dict) else None
+    prev_blocked = list(prev.get("blocked_by") or []) if prev else []
+    prev_reasons = list(prev.get("reasons") or []) if prev else []
+    revision_attempted = bool(revision_attempted or (prev.get("revision_attempted") if prev else False))
+    revision_allowed_prev = bool(prev.get("revision_allowed")) if prev else False
+
+    # (1) 第一轮 Critic 状态：无论 action 为何都必须识别（action=hold 不代表审查通过）
+    first_round_issues = ae.get("critic_issues") or []
+    first_high = [i for i in first_round_issues if i.get("severity") == "high"]
+
+    # (2) 独立安全复查（不信任派生布尔标志）+ 继承第一轮 Safety 否决
     inherited_veto = next(
         (r for r in (agent_results or []) if r.get("agent_name") == "safety" and r.get("recommendation") == "veto"),
         None,
     )
-    safety_check = inherited_veto or run_safety_agent(metrics, config)
-    if safety_check.get("recommendation") == "veto":
-        mapped = _VETO_ACTION_MAP.get(safety_check.get("veto_type"), "hold")
-        veto_applied = True
-        if action != mapped:
-            action = mapped
-            gate_reasons.append(
-                f"终审安全否决（{safety_check.get('veto_type')}）最高优先级，决策改为 {mapped}"
-            )
-    elif action == "clean":
-        # clean 必须重新通过 Critic 高危审查：
-        # 1) 继承第一轮 Critic 的高危结论（第二轮仲裁不得绕过第一轮的高危审查）；
-        # 2) 基于修订后的 metrics 重跑规则审查（修订引入的新问题同样拦截）。
-        first_round_issues = (metrics.get("agent_execution") or {}).get("critic_issues") or []
-        high_inherited = [i for i in first_round_issues if i.get("severity") == "high"]
-        review_targets = [r for r in (agent_results or []) if r.get("agent_name") in _ANALYSIS_AGENTS]
-        if not review_targets:
-            review_targets = [safety_check]
-        high_recheck = [i for i in _rule_critic_checks(metrics, review_targets) if i.get("severity") == "high"]
-        high = high_inherited + high_recheck
-        if high:
-            action = "hold"
-            gate_reasons.append(f"终审 Critic 高危 reject，clean 降级为 hold：{high[0].get('issue')}")
+    independent = evaluate_safety(metrics, config)
+    veto_type = independent["veto_type"]
+    if veto_type is None and inherited_veto is not None:
+        veto_type = inherited_veto.get("veto_type")
+    if independent["veto_type"]:
+        veto_reason = independent["reason"]
+    elif veto_type and inherited_veto is not None:
+        veto_reason = inherited_veto.get("conclusion") or f"第一轮安全否决（{veto_type}）"
+    else:
+        veto_reason = ""
 
+    new_blocked: list[str] = []
+    new_reasons: list[str] = []
+    action = current_action
+
+    # 优先级 1：Safety 否决（最高优先级，任何轮次不得翻案）
+    if veto_type:
+        veto_applied = True
+        mapped = _VETO_ACTION_MAP.get(veto_type, "hold")
+        if _rank(mapped) > _rank(action):
+            action = mapped
+        new_blocked.append(f"safety_veto:{veto_type}")
+        new_reasons.append(f"终审安全否决（{veto_type}）：{veto_reason}；最终决策 {action}")
+
+    # 优先级 2：Critic 高危（历史继承 + 修订后对 clean 重查）
+    recheck_high: list = []
+    if not veto_type:
+        if current_action == "clean":
+            review_targets = [r for r in (agent_results or []) if r.get("agent_name") in _ANALYSIS_AGENTS]
+            if not review_targets:
+                review_targets = [run_safety_agent(metrics, config)]
+            recheck_high = [i for i in _rule_critic_checks(metrics, review_targets) if i.get("severity") == "high"]
+        if first_high:
+            new_blocked.append("critic_high")
+            new_reasons.append(
+                f"第一轮 Critic 高危 reject（{first_high[0].get('issue')}）；该结论对后续轮次持续生效"
+            )
+        if recheck_high:
+            new_blocked.append("critic_high_recheck")
+            new_reasons.append(f"终审复查发现 Critic 高危（{recheck_high[0].get('issue')}）")
+        if (first_high or recheck_high) and action == "clean":
+            action = "hold"
+
+    # 幂等合并：历史阻断 + 本次发现，去重保序
+    blocked_by = _dedup(prev_blocked + new_blocked)
+    reasons = _dedup(prev_reasons + new_reasons)
+    status = "blocked" if blocked_by else "pass"
+
+    checks = {
+        "safety_veto": veto_type,
+        "weather_data_ok": independent["weather"].get("data_ok"),
+        "interval_data_ok": independent["interval"].get("data_ok"),
+        "interval_days": independent["interval"].get("days"),
+        "min_clean_interval_days": independent["interval"].get("min_days"),
+        "critic_first_round_high": len(first_high),
+        "critic_recheck_high": len(recheck_high),
+        "history_blocked": list(prev_blocked),
+    }
+
+    # 写回 metrics.decision（唯一真相源）
     if d.get("action") != action:
-        veto_type = safety_check.get("veto_type")
         updated = {
             **d,
             "action": action,
             "window": d.get("window") if action == "clean" else None,
-            "reason": "；".join([d.get("reason") or ""] + gate_reasons).strip("；") or d.get("reason") or "",
+            "reason": "；".join(_dedup([d.get("reason") or ""] + reasons)).strip("；") or d.get("reason") or "",
         }
-        if veto_applied and safety_check.get("recommendation") == "veto":
-            if veto_type == "weather":
-                updated["weather_block"] = True
-            elif veto_type == "interval":
-                updated["interval_block"] = True
+        if veto_applied and veto_type in ("weather", "interval"):
+            updated[f"{veto_type}_block"] = True
         metrics["decision"] = updated
+
+    revision_allowed = bool(revision_attempted and status == "pass" and action == "clean") or revision_allowed_prev
+
+    gate = {
+        "status": status,
+        "final_action": action,
+        "blocked_by": blocked_by,
+        "reasons": reasons,
+        "checks": checks,
+        "first_round_action": first_round_action,
+        "revision_attempted": revision_attempted,
+        "revision_allowed": revision_allowed,
+    }
 
     extended_trace = [
         *(decision_trace or []),
         {
             "factor": "终审安全/高危复查",
             "source": "唯一决策合并器 finalize_decision",
-            "value": ("阻断：" + gate_reasons[0]) if gate_reasons else "通过",
+            "value": (("阻断：" + reasons[0]) if reasons else ("通过" if status == "pass" else status)),
         },
     ]
-    ae = metrics.get("agent_execution")
+
     if ae is not None:
         ae["final_action"] = action
-        ae["final_gate"] = gate_reasons or ["终审通过：安全否决未触发，Critic 高危复查通过"]
+        ae["safety_veto_applied"] = veto_applied
+        ae["final_gate"] = gate
         ae["decision_trace"] = extended_trace
+
     return {
         "final_action": action,
         "veto_applied": veto_applied,
-        "gate_reasons": gate_reasons,
+        "gate_reasons": reasons,  # 兼容旧字段（list[str]，供 orchestrator 事件使用）
+        "gate": gate,
         "decision_trace": extended_trace,
         "llm_enhanced": llm_enhanced,
     }

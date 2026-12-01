@@ -283,6 +283,8 @@ async def stream_decision(overrides: dict | None = None):
                 veto_applied=team["veto_applied"],
                 llm_enhanced=team["llm_enhanced"],
                 decision_trace=team["decision_trace"],
+                first_round_action=team["final_action"],
+                revision_attempted=True,
             )
             yield envelope("decision_snapshot", metrics=metrics)
             # P0-7 修复：第二轮修订决策后，补发 agent_decision 更新事件，
@@ -337,6 +339,7 @@ async def stream_decision(overrides: dict | None = None):
         veto_applied=team["veto_applied"],
         llm_enhanced=team["llm_enhanced"],
         decision_trace=team["decision_trace"],
+        first_round_action=team["final_action"],
     )
     if finalized["gate_reasons"]:
         # 终审阻断时（如修订后的 clean 被安全/高危复查降级），补发快照与
