@@ -1,5 +1,7 @@
 import asyncio
+import os
 
+from data_sources import qweather_source
 from data_sources.models import now_iso, simulation_record
 from data_sources.open_meteo_air import get_air
 from data_sources.open_meteo_forecast import _daily_to_raw_days, get_forecast, sanitize_days
@@ -53,18 +55,41 @@ def demo_context() -> dict:
 
 
 async def fetch_context(lat: float, lng: float, loss_pct: float = 10.0) -> dict:
-    """聚合三个官方数据源（天气预报 / 空气质量预报 / PVGIS 历史气候）。
-    单源失败时该源降级为内置样例并追加 simulation 记录（显式标注，不伪装）；
-    每条数据的元数据见 data_source_records。"""
-    f, a, p = await asyncio.gather(
-        get_forecast(lat, lng),
-        get_air(lat, lng),
-        get_pvgis(lat, lng, loss_pct),
-    )
-    records = [f["record"], a["record"], p["record"]]
+    """聚合天气 / 空气质量 /（可选）历史气候数据源。
+
+    数据源可切换（环境变量 WEATHER_PROVIDER）：
+    - openmeteo（默认）：Open-Meteo 预报/空气 + PVGIS 历史；
+    - qweather：和风天气（国内直连）预报/空气；PVGIS 默认跳过（国外，华为云大陆区不可达；
+      如需启用设 ENABLE_PVGIS=1）。和风免费版无日辐照，辐照为"晴空+云量"估算并显式标注。
+    单源失败时该源降级为内置样例并追加 simulation 记录（显式标注，不伪装）。
+    """
+    provider = (os.getenv("WEATHER_PROVIDER") or "openmeteo").strip().lower()
+    if provider == "qweather":
+        f, a = await asyncio.gather(
+            qweather_source.get_forecast(lat, lng),
+            qweather_source.get_air(lat, lng),
+        )
+        records = [f["record"], a["record"]]
+        forecast_source, air_source = "qweather", "qweather"
+        theoretical = None
+        if os.getenv("ENABLE_PVGIS", "0") == "1":
+            p = await get_pvgis(lat, lng, loss_pct)
+            records.append(p["record"])
+            theoretical = p["pvgis"] if p["pvgis"] else None
+        expected_live = 3 if os.getenv("ENABLE_PVGIS", "0") == "1" else 2
+    else:
+        f, a, p = await asyncio.gather(
+            get_forecast(lat, lng),
+            get_air(lat, lng),
+            get_pvgis(lat, lng, loss_pct),
+        )
+        records = [f["record"], a["record"], p["record"]]
+        forecast_source, air_source = "open-meteo", "open-meteo-air"
+        theoretical = p["pvgis"] if p["pvgis"] else None
+        expected_live = 3
 
     if f["days"]:
-        forecast = {"days": f["days"], "source": "open-meteo", "fetched_at": f["record"]["fetched_at"], "quality": "live"}
+        forecast = {"days": f["days"], "source": forecast_source, "fetched_at": f["record"]["fetched_at"], "quality": "live"}
     else:
         forecast = {**FALLBACK_FORECAST, "fetched_at": now_iso(), "quality": "fallback"}
         records.append(
@@ -72,17 +97,15 @@ async def fetch_context(lat: float, lng: float, loss_pct: float = 10.0) -> dict:
         )
 
     if a["air"]:
-        air = {**a["air"], "source": "open-meteo-air", "fetched_at": a["record"]["fetched_at"], "quality": "live"}
+        air = {**a["air"], "source": air_source, "fetched_at": a["record"]["fetched_at"], "quality": "live"}
     else:
         air = {**FALLBACK_AIR, "fetched_at": now_iso(), "quality": "fallback"}
         records.append(
             simulation_record("fallback-builtin", "air_quality_forecast", lat, lng, FALLBACK_AIR, AIR_UNITS, "空气质量接口失败，降级样例")
         )
 
-    theoretical = p["pvgis"] if p["pvgis"] else None
-
     live_sources = sum(1 for x in (forecast.get("quality"), air.get("quality")) if x == "live") + (1 if theoretical else 0)
-    if live_sources == 3:
+    if live_sources == expected_live:
         quality = "live-good"
     elif live_sources >= 1:
         quality = "live-degraded"
