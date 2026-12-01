@@ -1,0 +1,36 @@
+{
+  "ok": true,
+  "source": {
+    "name": "Andasol-3 槽式光热电站 积灰运行数据（西班牙，公开数据集）",
+    "doi": "10.5281/zenodo.7061913",
+    "url": "https://zenodo.org/records/7061913",
+    "note": "公开实测数据标定（非本站/非新疆实测；CSP 镜面与光伏组件积灰机理同源）"
+  },
+  "samples": {
+    "total": 1891,
+    "days_min": 0.95,
+    "days_max": 126.0,
+    "gloss_min": 63.15,
+    "gloss_max": 101.2,
+    "bucket_days": 42
+  },
+  "soiling_rate_pct_per_day": {
+    "ols_slope": 0.0538,
+    "ols_intercept": 5.7317,
+    "ols_r2": 0.046,
+    "bucketed_weighted_slope": 0.0557,
+    "adopted": 0.0557
+  },
+  "cleaning": {
+    "events_detected": 5,
+    "post_clean_gloss_mean": 92.01,
+    "global_gloss_p95": 99.1,
+    "recovery_efficiency": 0.928
+  },
+  "comparison": {
+    "default_base_rate_per_day": 0.4,
+    "default_basis": "IEA PVPS Task 13 / NREL 干旱区文献保守值（0.1-0.5%/天）",
+    "calibrated_rate": 0.0557,
+    "statement": "默认参数仍取文献保守值 0.4%/天（不替换）；本标定值作为实证对照，供现场校准与答辩引用"
+  }
+}

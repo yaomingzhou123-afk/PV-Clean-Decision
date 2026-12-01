@@ -5,10 +5,12 @@
 不重复建设数据模型，不改变任何业务计算公式。
 """
 
+import json
 import os
 import re
 import uuid
 from datetime import datetime
+from pathlib import Path
 
 from data_sources.models import DATA_KINDS, STATUSES, now_iso
 
@@ -233,6 +235,46 @@ _PARAM_EVIDENCE = {
 }
 
 
+def _calibration_for(name: str) -> dict | None:
+    """公开实测数据标定对照（Andasol-3）。仅在标定报告存在时返回，不改变默认参数。"""
+    report_path = Path(__file__).resolve().parent.parent / "data" / "empirical" / "calibration_report.json"
+    if not report_path.exists():
+        return None
+    try:
+        report = json.loads(report_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    if not report.get("ok"):
+        return None
+    src = report.get("source") or {}
+    common = {
+        "dataset": src.get("name"),
+        "doi": src.get("doi"),
+        "url": src.get("url"),
+        "samples": (report.get("samples") or {}).get("total"),
+        "note": src.get("note"),
+    }
+    if name == "base_rate_per_day":
+        s = report.get("soiling_rate_pct_per_day") or {}
+        return {
+            **common,
+            "metric": "soiling_rate_pct_per_day",
+            "calibrated_value": s.get("adopted"),
+            "fit_note": f"OLS 斜率 {s.get('ols_slope')} %/天（R²={s.get('ols_r2')}，受降雨自清洁与测量噪声影响）；分桶加权 {s.get('bucketed_weighted_slope')} %/天",
+            "comparison": "低于默认 0.4%/天：Andasol-3 位于西班牙湿润气候（自然清洁强），与新疆干旱区文献值差异符合物理预期；默认值不替换，本值作实证对照",
+        }
+    if name == "recovery_efficiency":
+        c = report.get("cleaning") or {}
+        return {
+            **common,
+            "metric": "recovery_efficiency",
+            "calibrated_value": c.get("recovery_efficiency"),
+            "fit_note": f"清洗事件 {c.get('events_detected')} 次；清洗后 gloss 均值 {c.get('post_clean_gloss_mean')} / 全局 P95 {c.get('global_gloss_p95')}",
+            "comparison": "0.928 与默认 0.95 接近：公开实测数据交叉验证了默认取值的合理性",
+        }
+    return None
+
+
 def build_param_ledger(config: dict) -> dict:
     """把关键配置参数整理为结构化台账：值 / 单位 / 来源描述 / 版本 / 验证状态 + 实证元数据。
 
@@ -252,7 +294,7 @@ def build_param_ledger(config: dict) -> dict:
                 continue
             pid = f"PARAM-{name}"
             ev = _PARAM_EVIDENCE.get(name, _PARAM_DEFAULT_EVIDENCE)
-            ledger[pid] = {
+            entry = {
                 "param_id": pid,
                 "name": name,
                 "scope": scope,
@@ -268,6 +310,10 @@ def build_param_ledger(config: dict) -> dict:
                 "uncertainty": ev.get("uncertainty", "未评估"),
                 "empirical_verified": False,
             }
+            calib = _calibration_for(name)
+            if calib:
+                entry["calibration"] = calib
+            ledger[pid] = entry
     return ledger
 
 
