@@ -192,10 +192,53 @@ def _source_text(sources: dict, name: str, scope: str) -> str:
     return f"配置项 config.{scope}.{name}"
 
 
-def build_param_ledger(config: dict) -> dict:
-    """把关键配置参数整理为结构化台账：值 / 单位 / 来源描述 / 版本 / 验证状态。
+_PARAM_DEFAULT_EVIDENCE = {
+    "source_type": "model_assumption",
+    "source_ref": None,
+    "applicability": "配置默认值（通用演示，非本站实测）",
+    "uncertainty": "未评估",
+}
 
-    严格：除非被显式核实，一律 verified=False（研究区间、经验假设、待实测）。
+# 关键参数实证元数据（诚实标注：公开政策/文献/模型假设；未经本站实测一律 empirical_verified=False）
+_PARAM_EVIDENCE = {
+    "price_per_kwh": {"source_type": "policy_reference", "source_ref": "项目所在地燃煤发电基准价/上网电价政策（需以电站实际结算电价替换）", "applicability": "省级电价政策", "uncertainty": "未本地核定（演示值）"},
+    "cleaning_cost": {"source_type": "model_assumption", "source_ref": "清洗服务报价（人工/水/设备分项，需以合同替换）", "applicability": "按地区与电站规模", "uncertainty": "未本地核定（演示值）"},
+    "labor_cost": {"source_type": "model_assumption", "source_ref": "人工清洗成本（需以合同/报价替换）", "applicability": "按地区", "uncertainty": "未本地核定（演示值）"},
+    "water_cost": {"source_type": "model_assumption", "source_ref": "清洗用水成本（需以水价/合同替换）", "applicability": "按地区水价", "uncertainty": "未本地核定（演示值）"},
+    "equipment_cost": {"source_type": "model_assumption", "source_ref": "清洗设备摊销成本（需以采购/租赁数据替换）", "applicability": "按设备方案", "uncertainty": "未本地核定（演示值）"},
+    "downtime_hours": {"source_type": "model_assumption", "source_ref": "运维停机时长经验值（需以运维记录替换）", "applicability": "常规清洗作业", "uncertainty": "未评估"},
+    "efficiency": {"source_type": "model_assumption", "source_ref": "系统综合效率经验值（含线损/温度/逆变器），需以实际 PR 标定", "applicability": "通用晶硅系统", "uncertainty": "未本地标定"},
+    "pvgis_loss_pct": {"source_type": "public_dataset", "source_ref": "PVGIS 系统损失/公开光伏设计常用损失假设（需按现场 PR 校准）", "applicability": "温带气候", "uncertainty": "待按现场 PR 校准"},
+    "base_rate_per_day": {"source_type": "literature_model", "source_ref": "公开积灰/污损经验模型区间（需按文献核对并本地标定）", "applicability": "多尘大陆性气候", "uncertainty": "文献经验区间，未本地标定"},
+    "pm10_factor": {"source_type": "literature_model", "source_ref": "公开 PM10-积灰关系经验系数（需本地标定）", "applicability": "多尘环境", "uncertainty": "文献经验区间，未本地标定"},
+    "pm10_ref": {"source_type": "literature_model", "source_ref": "积灰模型基准浓度假设（文献/经验）", "applicability": "多尘环境", "uncertainty": "未本地标定"},
+    "pm25_factor": {"source_type": "literature_model", "source_ref": "公开 PM2.5-积灰关系经验系数（需本地标定）", "applicability": "多尘环境", "uncertainty": "文献经验区间，未本地标定"},
+    "pm25_ref": {"source_type": "literature_model", "source_ref": "细颗粒物基准浓度假设（文献/经验）", "applicability": "多尘环境", "uncertainty": "未本地标定"},
+    "max_loss": {"source_type": "literature_model", "source_ref": "公开积灰损失上限经验区间（需本地标定）", "applicability": "多尘环境", "uncertainty": "文献经验区间，未本地标定"},
+    "tilt_factor": {"source_type": "literature_model", "source_ref": "倾角对积灰影响经验系数（文献）", "applicability": "固定倾角电站", "uncertainty": "未本地标定"},
+    "recovery_efficiency": {"source_type": "literature_model", "source_ref": "公开清洗恢复效率研究（需本地实测标定）", "applicability": "常规清洗工艺", "uncertainty": "文献经验区间，未本地标定"},
+    "rain_clean_effect": {"source_type": "literature_model", "source_ref": "公开降雨自然清洁研究（需本地实测标定）", "applicability": "有有效降雨区域", "uncertainty": "未本地标定"},
+    "rain_clean_threshold_mm": {"source_type": "literature_model", "source_ref": "有效降雨阈值经验值（文献/现场规程）", "applicability": "按降水特征", "uncertainty": "未本地标定"},
+    "wind_limit_ms": {"source_type": "user_policy", "source_ref": "用户配置的安全阈值（非行业统一标准）", "applicability": "按现场作业规程调整", "uncertainty": "策略值"},
+    "rain_limit_mm": {"source_type": "user_policy", "source_ref": "用户配置的安全阈值（非行业统一标准）", "applicability": "按现场作业规程调整", "uncertainty": "策略值"},
+    "min_clean_interval_days": {"source_type": "user_policy", "source_ref": "清洗最小间隔（用户配置/设备与成本约束）", "applicability": "按运维策略", "uncertainty": "策略值"},
+    "low_soiling_threshold_pct": {"source_type": "model_assumption", "source_ref": "低污损判定阈值假设（需现场标定）", "applicability": "通用", "uncertainty": "未本地标定"},
+    "horizon_days": {"source_type": "model_assumption", "source_ref": "经济评估期设定", "applicability": "通用", "uncertainty": "设定值"},
+    "partial_min_ratio": {"source_type": "model_assumption", "source_ref": "分区清洗比例下限假设（启发式）", "applicability": "分区清洗", "uncertainty": "未本地标定"},
+    "partial_max_ratio": {"source_type": "model_assumption", "source_ref": "分区清洗比例上限假设（启发式）", "applicability": "分区清洗", "uncertainty": "未本地标定"},
+    "capacity_mw": {"source_type": "user_input", "source_ref": "电站装机容量（用户输入）", "applicability": "站点", "uncertainty": "以铭牌/并网容量为准"},
+    "lat": {"source_type": "user_input", "source_ref": "站点纬度（用户输入）", "applicability": "站点", "uncertainty": "以实际坐标为准"},
+    "lng": {"source_type": "user_input", "source_ref": "站点经度（用户输入）", "applicability": "站点", "uncertainty": "以实际坐标为准"},
+    "days_since_clean": {"source_type": "user_input", "source_ref": "距上次清洗天数（用户输入/运维记录）", "applicability": "站点", "uncertainty": "以运维记录为准"},
+}
+
+
+def build_param_ledger(config: dict) -> dict:
+    """把关键配置参数整理为结构化台账：值 / 单位 / 来源描述 / 版本 / 验证状态 + 实证元数据。
+
+    实证元数据（source_type/source_ref/applicability/uncertainty/empirical_verified）用于诚实说明
+    参数是"用户输入 / 公开政策 / 文献模型 / 模型假设"哪一类，以及是否经本站实测。
+    严格：未经本站实测一律 verified=False、empirical_verified=False（不把估算当实测）。
     """
     sources = config.get("sources") or {}
     version = config.get("version") or "v3.0.7"
@@ -208,6 +251,7 @@ def build_param_ledger(config: dict) -> dict:
             if not isinstance(value, (int, float)):
                 continue
             pid = f"PARAM-{name}"
+            ev = _PARAM_EVIDENCE.get(name, _PARAM_DEFAULT_EVIDENCE)
             ledger[pid] = {
                 "param_id": pid,
                 "name": name,
@@ -218,6 +262,11 @@ def build_param_ledger(config: dict) -> dict:
                 "version": version,
                 "verified": False,
                 "verification_status": "unverified_reference",
+                "source_type": ev["source_type"],
+                "source_ref": ev.get("source_ref"),
+                "applicability": ev.get("applicability", "配置默认值"),
+                "uncertainty": ev.get("uncertainty", "未评估"),
+                "empirical_verified": False,
             }
     return ledger
 
