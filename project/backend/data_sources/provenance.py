@@ -343,6 +343,8 @@ def build_derived(metrics: dict, config: dict, sources: list, context: dict | No
             "value": soiling.get("loss_ratio"),
             "unit": "1",
             "method": soiling.get("method"),
+            "exposure_basis": (soiling.get("exposure") or {}).get("basis"),
+            "time_semantics": (soiling.get("exposure") or {}).get("note"),
             "formula_id": "F-SOILING-LINEAR",
             "formula": KNOWN_FORMULAS["F-SOILING-LINEAR"],
             "inputs": [

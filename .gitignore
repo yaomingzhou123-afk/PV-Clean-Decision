@@ -31,3 +31,7 @@ Thumbs.db
 dist/
 build/
 *.egg-info/
+
+# 评测生成物（benchmark 运行产生，不提交）
+benchmark/report.json
+project/backend/benchmark/report.json

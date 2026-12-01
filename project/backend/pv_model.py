@@ -130,6 +130,20 @@ def estimate_soiling(config: dict, context: dict, soiling_override_ratio: float 
     if override is not None:
         limitations.append("当前污损值为用户手动假设，仅用于模拟实验室对照，不是模型或实测结果")
 
+    # P0（时间语义修复）：PM10 来自短期预报/近实时（未来 48h）或模拟，
+    # 不能当作过去 days_since_clean 整个周期的历史平均颗粒物暴露；系统未接入历史实测序列。
+    if not air:
+        exposure_basis = "unavailable"
+    elif air.get("quality") in ("demo", "fallback") or context.get("quality") in ("demo", "fallback"):
+        exposure_basis = "simulated"
+    else:
+        exposure_basis = "forecast_proxy"
+    drivers.append(
+        f"PM10 为短期预报/近实时代理（{exposure_basis}），不代表过去 {days} 天的历史平均暴露"
+    )
+    limitations.append(
+        "PM10 来自短期预报/近实时，非历史周期实测：污损损失为模型估算（model_estimate），不得作为实测污损率"
+    )
     return {
         "daily_rate_pct": round(daily_rate * 100, 3),
         "days": days,
@@ -142,6 +156,15 @@ def estimate_soiling(config: dict, context: dict, soiling_override_ratio: float 
         "model_loss_ratio": round(model_loss, 4),
         "override_applied": override is not None,
         "method": "user_assumption" if override is not None else "model_estimate",
+        "loss_evidence_grade": "user_assumption" if override is not None else "model_estimate",
+        "exposure": {
+            "basis": exposure_basis,
+            "pm10_representativeness": "short_term_proxy",
+            "historical_exposure_available": False,
+            "note": "PM10 为未来48h预报/近实时，不能代表过去 days_since_clean 周期的历史颗粒物暴露；未接入历史实测序列",
+            "applicability": "短期预报/近实时作为累积暴露代理，误差随季节与气候显著",
+            "uncertainty": "未本地标定；不作实测",
+        },
         "drivers": drivers,
         "data_completeness": env["data_completeness"],
         "natural_clean_expected": env["natural_clean_expected"],
@@ -430,6 +453,12 @@ def compute_metrics(config: dict, context: dict, include_sensitivity: bool = Tru
             "interval_block": interval_block,
             "min_clean_interval_days": min_interval,
             "economics_ok": economics_ok,
+            "soiling_evidence_grade": soiling.get("loss_evidence_grade"),
+            "soiling_exposure_basis": (soiling.get("exposure") or {}).get("basis"),
+            "manual_review_recommended": bool(
+                (soiling.get("exposure") or {}).get("basis") != "observed"
+                and (site["days_since_clean"] >= 30 or (soiling.get("loss_pct") or 0) >= 20)
+            ),
         },
         "data_quality": {
             "forecast_source": forecast.get("source"),
