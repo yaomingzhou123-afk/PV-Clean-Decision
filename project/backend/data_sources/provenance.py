@@ -223,40 +223,45 @@ def build_param_ledger(config: dict) -> dict:
 
 
 def _pick_source(sources: list, data_type: str, source_hint=None, fetched_hint=None, quality_hint=None):
-    """按**实际参与计算的数据记录**精确匹配 source_id，避免简单取同类型第一条。
+    """按**实际参与计算的数据记录**精确匹配 source_id。
 
-    匹配优先级：source+fetched 精确 → fetched 精确 → source 精确 → quality 映射（demo/fallback→simulation，live→forecast）→ 非过期兜底。
+    规则：提供 source_hint / fetched_hint 时，只接受精确命中（source+fetched→fetched→source，且必须唯一）；
+    精确匹配失败**返回 None（绝不退回同类型第一条）**，由 build_derived 记录"来源不匹配"。
+    仅在未提供精确 hint 时，才允许按 quality→data_kind 唯一映射，且映射结果必须唯一。
     """
     candidates = [s for s in sources if s.get("data_type") == data_type]
     if not candidates:
         return None
-    if source_hint:
-        for s in candidates:
-            if s.get("source") == source_hint and (not fetched_hint or s.get("fetched_at") == fetched_hint):
-                return s.get("source_id")
-    if fetched_hint:
-        for s in candidates:
-            if s.get("fetched_at") == fetched_hint:
-                return s.get("source_id")
-    if source_hint:
-        for s in candidates:
-            if s.get("source") == source_hint:
-                return s.get("source_id")
+
+    def _unique(matched):
+        return matched[0].get("source_id") if len(matched) == 1 else None
+
+    if source_hint or fetched_hint:
+        if source_hint and fetched_hint:
+            r = _unique([s for s in candidates if s.get("source") == source_hint and s.get("fetched_at") == fetched_hint])
+            if r:
+                return r
+        if fetched_hint:
+            r = _unique([s for s in candidates if s.get("fetched_at") == fetched_hint])
+            if r:
+                return r
+        if source_hint:
+            r = _unique([s for s in candidates if s.get("source") == source_hint])
+            if r:
+                return r
+        return None  # 精确匹配失败：不盲取同类型第一条
+
     if quality_hint:
         want_kind = "simulation" if quality_hint in ("demo", "fallback") else "forecast"
-        for s in candidates:
-            if s.get("data_kind") == want_kind:
-                return s.get("source_id")
-    for s in candidates:
-        if not s.get("is_expired"):
-            return s.get("source_id")
-    return candidates[0].get("source_id")
+        return _unique([s for s in candidates if s.get("data_kind") == want_kind])
+    return None
 
 
-def build_derived(metrics: dict, config: dict, sources: list, context: dict | None = None) -> list:
+def build_derived(metrics: dict, config: dict, sources: list, context: dict | None = None) -> tuple:
     """为污损率、发电量、净收益等派生字段生成结构化溯源：公式ID + 输入字段 + 参数引用 + 来源ID。
 
     来源引用按 context 中**实际使用的数据记录**精确匹配（同类型多条时不取第一条盲选）。
+    返回 (derived, match_errors)：match_errors 记录精确匹配失败（禁止用同类型记录伪装来源）。
     """
     context = context or {}
     soiling = metrics.get("soiling") or {}
@@ -265,6 +270,7 @@ def build_derived(metrics: dict, config: dict, sources: list, context: dict | No
     soiling_cfg = config.get("soiling") or {}
     econ_cfg = config.get("economics") or {}
     derived = []
+    match_errors: list = []
 
     weather_hint = context.get("forecast") or {}
     air_hint = context.get("air") or {}
@@ -273,6 +279,14 @@ def build_derived(metrics: dict, config: dict, sources: list, context: dict | No
     air_src = _pick_source(sources, "air_quality_forecast", air_hint.get("source"),
                            air_hint.get("fetched_at"), air_hint.get("quality"))
     pvgis_src = _pick_source(sources, "solar_resource_historical", source_hint="pvgis")
+
+    # 精确匹配失败（有 hint 但无唯一命中）→ 记录来源不匹配，禁止用同类型兜底记录伪装
+    if weather_src is None and (weather_hint.get("source") or weather_hint.get("fetched_at")) and any(s.get("data_type") == "weather_forecast" for s in sources):
+        match_errors.append(f"天气来源精确匹配失败（source={weather_hint.get('source')!r}, fetched={weather_hint.get('fetched_at')!r}），拒绝使用同类型兜底记录")
+    if air_src is None and (air_hint.get("source") or air_hint.get("fetched_at")) and any(s.get("data_type") == "air_quality_forecast" for s in sources):
+        match_errors.append(f"空气质量来源精确匹配失败（source={air_hint.get('source')!r}, fetched={air_hint.get('fetched_at')!r}），拒绝使用同类型兜底记录")
+    if pvgis_src is None and econ.get("theoretical_source") == "pvgis" and any(s.get("data_type") == "solar_resource_historical" for s in sources):
+        match_errors.append("PVGIS 历史来源精确匹配失败（source=pvgis），拒绝用其它类型记录伪装 PVGIS 来源")
 
     if soiling.get("loss_ratio") is not None:
         derived.append({
@@ -396,7 +410,7 @@ def build_derived(metrics: dict, config: dict, sources: list, context: dict | No
             "params": [{"name": "cleaning_cost", "value": econ_cfg.get("cleaning_cost"), "ref": "PARAM-cleaning_cost"}],
             "sources": [],
         })
-    return derived
+    return derived, match_errors
 
 
 def _scan_secrets(obj, path="$") -> list:
@@ -437,16 +451,22 @@ def sanitize_secrets(obj):
     return obj
 
 
-def _check_required_derived(metrics: dict, derived: list, source_ids: set, has_sources: bool) -> list:
-    """强制检查关键派生字段是否具备必要输入、参数与来源引用（不能只校验"已存在引用"是否合法）。"""
-    errors = []
+def _check_required_derived(metrics: dict, derived: list, source_ids: set, src_type: dict, is_live: bool, match_errors: list) -> list:
+    """强制检查关键派生字段的必要输入 / 参数 / 来源完整性。
+
+    - 精确匹配失败（match_errors）一律判错，禁止用同类型记录伪装来源；
+    - 来源缺失：live 场景关键来源缺失判 invalid（即使 has_sources=False 也不跳过）；demo/simulation 允许无来源；
+    - live 场景每个输入必须有来源引用 ref。
+    """
+    errors = list(match_errors or [])
+    econ = metrics.get("economics") or {}
     by_field = {}
     for d in derived:
         f = d.get("field")
         if not f:
             continue
         if f in REQUIRED_DERIVED and d.get("revision"):
-            continue  # 修订条目单独记录，不覆盖首轮主条目
+            continue  # 修订条目不覆盖首轮主条目
         if f not in by_field:
             by_field[f] = d
     for field, spec in REQUIRED_DERIVED.items():
@@ -460,8 +480,11 @@ def _check_required_derived(metrics: dict, derived: list, source_ids: set, has_s
             continue
         inputs = d.get("inputs") or []
         input_names = {i.get("name") for i in inputs}
-        if field == "economics.theory_mwh_day" and not ({"E_d", "avg_irradiance"} & input_names):
-            errors.append(f"{field} 缺少必要输入（E_d 或 avg_irradiance）")
+        if field == "economics.theory_mwh_day":
+            ts_ = econ.get("theoretical_source")
+            need = "E_d" if ts_ == "pvgis" else "avg_irradiance"
+            if need not in input_names:
+                errors.append(f"{field} 缺少必要输入 {need}（theoretical_source={ts_}）")
         for req in spec["inputs"]:
             if req not in input_names:
                 errors.append(f"{field} 缺少必要输入 {req}")
@@ -469,31 +492,51 @@ def _check_required_derived(metrics: dict, derived: list, source_ids: set, has_s
         for req in spec["params"]:
             if req not in param_names:
                 errors.append(f"{field} 缺少必要参数 {req}")
-        if has_sources and spec["require_source"] and not (d.get("sources")):
-            errors.append(f"{field} 缺少来源引用")
-        if has_sources:
+        # 来源完整性
+        if spec["require_source"] and not (d.get("sources")) and is_live:
+            errors.append(f"{field} live 场景关键来源缺失，判定 invalid")
+        # 输入引用：live 强制非空
+        if is_live:
             for inp in inputs:
                 if not inp.get("ref"):
                     errors.append(f"{field} 输入 {inp.get('name')} 缺少来源引用 ref")
+        # theoretical_source 与来源类型一致（PVGIS 对应）
+        if field == "economics.theory_mwh_day" and econ.get("theoretical_source") == "pvgis":
+            ed = next((i for i in inputs if i.get("name") == "E_d"), None)
+            if ed is not None and ed.get("ref") in src_type and src_type[ed["ref"]] != "solar_resource_historical":
+                errors.append(f"{field} PVGIS 来源与实际 theoretical_source=pvgis 不符（ref 类型 {src_type[ed['ref']]}）")
     return errors
 
 
-def validate(metrics: dict, provenance: dict) -> dict:
-    """provenance_validator：校验来源ID、字段关联、单位、时间、公式、参数引用是否合法。"""
+def validate(metrics: dict, provenance: dict, context: dict | None = None) -> dict:
+    """provenance_validator：校验来源ID唯一性/数据类型/时间/单位/公式/参数引用与关键字段来源完整性。"""
     errors = []
     warnings = []
     sources = provenance.get("sources") or []
     ledger = provenance.get("params") or {}
     derived = provenance.get("derived") or []
+    match_errors = provenance.get("source_match_errors") or []
     source_ids = {s.get("source_id") for s in sources if s.get("source_id")}
     src_type = {s.get("source_id"): s.get("data_type") for s in sources if s.get("source_id")}
     param_ids = set(ledger.keys())
     derived_fields = {d.get("field") for d in derived if d.get("field")}
 
+    overall = (metrics.get("data_quality") or {}).get("overall_quality")
+    if not overall and context:
+        overall = context.get("quality")
+    is_live = str(overall or "").startswith("live")
+
+    ids_list = [s.get("source_id") for s in sources if s.get("source_id")]
+    dups = sorted({i for i in ids_list if ids_list.count(i) > 1})
+    if dups:
+        errors.append("source_id 重复：" + ", ".join(dups))
+
     for s in sources:
         sid = s.get("source_id")
         if not sid:
             errors.append("来源记录缺少 source_id")
+        if not s.get("data_type"):
+            errors.append(f"{sid} 缺少 data_type")
         if s.get("data_kind") not in DATA_KINDS:
             errors.append(f"{sid} data_kind 非法：{s.get('data_kind')}")
         if s.get("status") not in STATUSES:
@@ -523,9 +566,7 @@ def validate(metrics: dict, provenance: dict) -> dict:
                 if field in EXPECTED_UNITS and u != EXPECTED_UNITS[field]:
                     errors.append(f"{sid} 字段 {field} 单位错误：{u!r} 应为 {EXPECTED_UNITS[field]!r}")
 
-    dq = metrics.get("data_quality") or {}
-    overall = dq.get("overall_quality") or ""
-    if str(overall).startswith("live") and any(s.get("is_simulated") for s in sources):
+    if is_live and any(s.get("is_simulated") for s in sources):
         warnings.append("live 质量下存在模拟数据源，需在决策中显式标注，不得冒充真实数据")
 
     for d in derived:
@@ -548,7 +589,7 @@ def validate(metrics: dict, provenance: dict) -> dict:
             if ref and ref not in param_ids:
                 errors.append(f"{field} 参数 {p.get('name')} 引用无效 {ref}")
 
-    errors.extend(_check_required_derived(metrics, derived, source_ids, bool(sources)))
+    errors.extend(_check_required_derived(metrics, derived, source_ids, src_type, is_live, match_errors))
 
     leaked = _scan_secrets(provenance)
     if leaked:
@@ -557,6 +598,7 @@ def validate(metrics: dict, provenance: dict) -> dict:
     return {
         "valid": not errors,
         "critical": bool(errors),
+        "is_live": is_live,
         "errors": errors,
         "warnings": warnings,
         "checked_sources": len(sources),
@@ -569,15 +611,16 @@ def build_provenance(config: dict, context: dict, metrics: dict, trace_id: str |
     records = context.get("data_source_records") or []
     sources = assign_source_ids(records, trace_id)
     params = build_param_ledger(config)
-    derived = build_derived(metrics, config, sources, context)
+    derived, match_errors = build_derived(metrics, config, sources, context)
     prov = {
         "trace_id": trace_id,
         "generated_at": now_iso(),
         "sources": sources,
         "params": params,
         "derived": derived,
+        "source_match_errors": match_errors,
     }
-    prov["validation"] = validate(metrics, prov)
+    prov["validation"] = validate(metrics, prov, context)
     return prov
 
 

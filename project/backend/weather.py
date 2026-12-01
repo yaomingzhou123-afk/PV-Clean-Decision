@@ -33,16 +33,21 @@ AIR_UNITS = {"pm10": "μg/m³", "pm2_5": "μg/m³", "dust": "μg/m³"}
 
 def demo_context() -> dict:
     """演示模式：完全离线，全部数据为 simulation，显式标注，不伪装成任何真实接口数据。"""
+    ts = now_iso()
     records = [
         simulation_record("demo-builtin", "weather_forecast", 44.01, 87.31, DEMO_FORECAST, FORECAST_UNITS, "演示 3 天"),
         simulation_record("demo-builtin", "air_quality_forecast", 44.01, 87.31, DEMO_AIR, AIR_UNITS, "演示 48 小时"),
     ]
+    for r in records:
+        r["fetched_at"] = ts
+    forecast = {**DEMO_FORECAST, "fetched_at": ts, "quality": "demo", "record_source_id": records[0]["source_id"]}
+    air = {**DEMO_AIR, "fetched_at": ts, "quality": "demo", "record_source_id": records[1]["source_id"]}
     return {
-        "forecast": {**DEMO_FORECAST, "fetched_at": now_iso(), "quality": "demo"},
-        "air": {**DEMO_AIR, "fetched_at": now_iso(), "quality": "demo"},
+        "forecast": forecast,
+        "air": air,
         "theoretical": None,
         "quality": "demo",
-        "fetched_at": now_iso(),
+        "fetched_at": ts,
         "data_source_records": records,
     }
 

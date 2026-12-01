@@ -73,15 +73,15 @@ def test_missing_required_param():
     assert any("economics.theory_mwh_day 缺少必要参数 capacity_mw" in e for e in res["errors"])
 
 
-# 3. 缺失必要来源（有来源时，关键字段必须引用来源）
+# 3. 缺失必要来源：live 场景关键来源缺失 → invalid（demo/simulation 允许无来源，按新规范区分）
 def test_missing_required_source():
-    m = demo_metrics()
+    m = live_metrics(theoretical=True)  # live 场景
     prov = copy.deepcopy(m["provenance"])
     soiling = field_entry(prov, "soiling.loss_ratio")
     soiling["sources"] = []
     res = provenance.validate(m, prov)
     assert res["valid"] is False
-    assert any("soiling.loss_ratio 缺少来源引用" in e for e in res["errors"])
+    assert any("live 场景关键来源缺失" in e for e in res["errors"])
 
 
 # 4/5/6. 时间：缺失 / 格式非法 / 无时区 → invalid（不得 fresh），并视为错误
@@ -205,3 +205,104 @@ def test_second_round_evidence_complete():
     out2 = legacy_agents.defer_plan(m, cfg)
     assert out2["provenance"]["revision"]["stage"] == "second_round_defer"
     assert first_fields <= {d["field"] for d in out2["provenance"]["derived"]}
+
+
+# ===================== P2A 最后加固（严格来源匹配 / 时间 / 唯一性） =====================
+
+def _live_cfg_ctx(ghost=False, records=True, theoretical=True):
+    cfg = json.loads(json.dumps(CONFIG))
+    cfg["scenario"] = "live"
+    recs = []
+    if records:
+        recs = [
+            make_record("open-meteo-forecast", "weather_forecast", "forecast", 44, 87, {"days": 3},
+                        {"irradiance": "kWh/m²", "rain": "mm", "wind": "m/s", "cloud": "%"}, "t", fetched_at=TS),
+            make_record("open-meteo-air", "air_quality_forecast", "forecast", 44, 87, {"pm10": 135.0},
+                        {"pm10": "μg/m³", "pm2_5": "μg/m³", "dust": "μg/m³"}, "t", fetched_at=TS),
+        ]
+        if theoretical:
+            recs.append(make_record("pvgis", "solar_resource_historical", "historical", 44, 87,
+                                    {"E_d": 3.79}, {"E_d": "kWh/kWp"}, "m=11", fetched_at=TS))
+    fh = "2026-09-09T00:00:00+08:00" if ghost else TS
+    src = "ghost" if ghost else "open-meteo"
+    ctx = {
+        "forecast": {"days": [{"date": str(i), "irradiance": 5.8, "rain": 0, "wind": 9, "cloud": 0} for i in range(3)],
+                     "source": src, "quality": "live", "fetched_at": fh},
+        "air": {"pm10": 135.0, "source": "open-meteo-air", "quality": "live", "fetched_at": TS},
+        "theoretical": {"E_d": 3.79, "month": 11} if theoretical else None,
+        "quality": "live-good", "fetched_at": TS, "data_source_records": recs,
+    }
+    return cfg, ctx
+
+
+# 精确匹配失败：不盲取同类型第一条，返回 None 并记录来源不匹配
+def test_precise_match_failure_no_fallback():
+    srcs = [
+        {"source_id": "A", "data_type": "weather_forecast", "source": "real", "fetched_at": "T1", "data_kind": "forecast"},
+        {"source_id": "B", "data_type": "weather_forecast", "source": "other", "fetched_at": "T2", "data_kind": "forecast"},
+    ]
+    assert provenance._pick_source(srcs, "weather_forecast", source_hint="ghost", fetched_hint="T9") is None
+
+    cfg, ctx = _live_cfg_ctx(ghost=True)
+    m = compute_metrics(cfg, ctx)
+    assert m["provenance"]["source_match_errors"], "hint 不匹配时必须记录来源不匹配错误"
+    assert m["data_quality"]["provenance_valid"] is False
+    assert any("精确匹配失败" in e for e in m["provenance"]["validation"]["errors"])
+
+
+# 错误 PVGIS 来源：theoretical_source=pvgis 却挂到非 PVGIS 来源，或用了错误的输入
+def test_wrong_pvgis_source():
+    cfg, ctx = _live_cfg_ctx(theoretical=True)
+    m = compute_metrics(cfg, ctx)
+    assert m["economics"]["theoretical_source"] == "pvgis"
+    by_type = {s["data_type"]: s["source_id"] for s in m["provenance"]["sources"]}
+    prov = copy.deepcopy(m["provenance"])
+    theo = field_entry(prov, "economics.theory_mwh_day")
+    for inp in theo["inputs"]:
+        if inp["name"] == "E_d":
+            inp["ref"] = by_type["weather_forecast"]  # 错误：PVGIS 发电量挂到天气来源
+    res = provenance.validate(m, prov)
+    assert res["valid"] is False
+    assert any(("PVGIS" in e) or ("错误来源类型" in e) for e in res["errors"])
+
+    # theoretical_source=pvgis 但缺少 E_d 输入（用了 avg_irradiance 冒充）
+    prov2 = copy.deepcopy(m["provenance"])
+    theo2 = field_entry(prov2, "economics.theory_mwh_day")
+    theo2["inputs"] = [{"name": "avg_irradiance", "value": 5.8, "unit": "kWh/m²", "ref": by_type["weather_forecast"]}]
+    res2 = provenance.validate(m, prov2)
+    assert res2["valid"] is False
+    assert any("缺少必要输入 E_d" in e for e in res2["errors"])
+
+
+# live 无来源：关键来源缺失判 invalid（不能因 has_sources=False 跳过）
+def test_live_missing_source_invalid():
+    cfg, ctx = _live_cfg_ctx(records=False)
+    m = compute_metrics(cfg, ctx)
+    assert m["data_quality"]["provenance_valid"] is False
+    assert any("live 场景关键来源缺失" in e for e in m["provenance"]["validation"]["errors"])
+
+
+# 重复 source_id：判 invalid
+def test_duplicate_source_id_invalid():
+    prov = {
+        "sources": [
+            {"source_id": "S1", "data_type": "weather_forecast", "data_kind": "forecast", "status": "ok",
+             "fetched_at": TS, "time_valid": True, "valid_time": "t", "is_simulated": False},
+            {"source_id": "S1", "data_type": "air_quality_forecast", "data_kind": "forecast", "status": "ok",
+             "fetched_at": TS, "time_valid": True, "valid_time": "t", "is_simulated": False},
+        ],
+        "params": {}, "derived": [],
+    }
+    res = provenance.validate({}, prov)
+    assert res["valid"] is False
+    assert any("source_id 重复" in e for e in res["errors"])
+
+
+# 模拟场景来源缺失：demo/simulation 允许无来源（与 live 区分）
+def test_simulation_missing_source_allowed():
+    m = demo_metrics()
+    assert str((m["data_quality"] or {}).get("overall_quality")).startswith("demo")
+    prov = copy.deepcopy(m["provenance"])
+    field_entry(prov, "soiling.loss_ratio")["sources"] = []
+    res = provenance.validate(m, prov)
+    assert res["valid"] is True, f"demo/simulation 允许无来源，实际错误：{res['errors']}"
