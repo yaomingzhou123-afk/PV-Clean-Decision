@@ -13,6 +13,7 @@ import json
 import time
 
 import llm
+from data_sources import provenance as provenance_mod
 from safety_checks import evaluate_safety
 
 AGENT_TEAM_META = {
@@ -82,6 +83,7 @@ def _result(
     inputs_read: dict,
     status: str = "ok",
     veto_type: str | None = None,
+    evidence_refs: list | None = None,
 ) -> dict:
     return {
         "agent_name": agent,
@@ -98,6 +100,7 @@ def _result(
         "confidence": confidence,
         "inputs_read": inputs_read,
         "veto_type": veto_type,
+        "evidence_refs": evidence_refs or [],
         "ts": _now(),
     }
 
@@ -123,6 +126,36 @@ def _sources_of(metrics: dict) -> list:
 
 def _simulated_present(sources: list) -> bool:
     return any(s.get("is_simulated") for s in sources)
+
+
+def _agent_evidence_refs(metrics: dict, agent_name: str | None) -> list:
+    """把 Agent 结论关联到实际使用的证据：来源 source_id / 参数 param_id / 派生字段。
+
+    证据引用全部指向 metrics.provenance 中真实存在的对象；provenance 缺失时返回空（不虚构来源）。
+    """
+    prov = metrics.get("provenance") or {}
+    sources = prov.get("sources") or []
+    derived_fields = {d.get("field") for d in (prov.get("derived") or [])}
+
+    def src(data_type):
+        return next(
+            (s.get("source_id") for s in sources if s.get("data_type") == data_type and s.get("source_id")),
+            None,
+        )
+
+    def dref(field):
+        return f"provenance.derived:{field}" if field in derived_fields else None
+
+    mapping = {
+        "weather": [src("weather_forecast")],
+        "soiling": [src("air_quality_forecast"), dref("soiling.loss_ratio")],
+        "pv_performance": [src("weather_forecast"), src("solar_resource_historical"), dref("economics.theory_mwh_day")],
+        "economics": [src("solar_resource_historical"), dref("economics.theory_mwh_day"), dref("economics.net_gain"), "PARAM-price_per_kwh", "PARAM-cleaning_cost"],
+        "safety": [src("weather_forecast"), "PARAM-wind_limit_ms", "PARAM-rain_limit_mm", "PARAM-min_clean_interval_days"],
+        "critic": [src("weather_forecast"), src("air_quality_forecast"), dref("economics.net_gain")],
+        "decision": [dref("economics.net_gain"), "PARAM-min_clean_interval_days"],
+    }
+    return [r for r in mapping.get(agent_name, []) if r]
 
 
 # ---------------------------------------------------------------------------
@@ -647,14 +680,21 @@ async def run_team(metrics: dict, config: dict) -> dict:
     rule_issues = [i for i in critic_result.get("inputs_read", {}).keys()]
     high_issues = _rule_critic_checks(metrics, results[:-2]) + [i for i in (llm_issues or []) if i.get("severity") == "high"]
 
+    # Prompt 2A：为七 Agent 的关键结论关联真实证据引用，并做证据校验（禁止虚构来源）
+    for res in results:
+        res["evidence_refs"] = _agent_evidence_refs(metrics, res.get("agent_name"))
+    evidence_validation = provenance_mod.validate_agent_evidence(results, metrics.get("provenance") or {})
+
     metrics["agent_execution"] = {
         "agents": results,
         "order": order,
+        "trace_id": metrics.get("trace_id"),
         "critic_issues": _rule_critic_checks(metrics, results[:-2]) + (llm_issues or []),
         "decision_trace": trace,
         "llm_enhanced": llm_enhanced,
         "final_action": final_action,
         "safety_veto_applied": veto_applied,
+        "evidence_validation": evidence_validation,
     }
     return {
         "agent_results": results,
@@ -770,6 +810,12 @@ def finalize_decision(
             new_reasons.append(f"终审复查发现 Critic 高危（{recheck_high[0].get('issue')}）")
         if (first_high or recheck_high) and action == "clean":
             action = "hold"
+
+    # 证据链校验（Prompt 2A）：provenance 未通过（疑似数据造假/来源缺失/单位或引用非法）不得 clean
+    if action == "clean" and (metrics.get("data_quality") or {}).get("provenance_valid", True) is False:
+        action = "hold"
+        new_blocked.append("provenance_invalid")
+        new_reasons.append("证据链校验未通过（数据来源/单位/公式/参数引用异常），阻止 clean")
 
     # 幂等合并：历史阻断 + 本次发现，去重保序
     blocked_by = _dedup(prev_blocked + new_blocked)

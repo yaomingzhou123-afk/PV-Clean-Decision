@@ -1,5 +1,7 @@
 import copy
 
+from data_sources import provenance as provenance_mod
+
 
 def validate_config(config: dict) -> None:
     errors = []
@@ -273,7 +275,9 @@ def sensitivity_analysis(config: dict, context: dict, base_action: str, base_net
     }
 
 
-def compute_metrics(config: dict, context: dict, include_sensitivity: bool = True, soiling_override_ratio: float | None = None) -> dict:
+def compute_metrics(config: dict, context: dict, include_sensitivity: bool = True, soiling_override_ratio: float | None = None, trace_id: str | None = None) -> dict:
+    if trace_id is None and isinstance(context, dict):
+        trace_id = context.get("trace_id")
     validate_config(config)
     site = config["site"]
     econ = config["economics"]
@@ -294,7 +298,7 @@ def compute_metrics(config: dict, context: dict, include_sensitivity: bool = Tru
         "fallback" in (context.get("quality"), forecast_quality, air_quality)
     )
     if insufficient and (len(days) < 2 or air.get("pm10") is None or critical_source_fallback):
-        return {
+        metrics = {
             "site": site,
             "soiling": {
                 "loss_pct": None, "loss_ratio": None, "days": site["days_since_clean"],
@@ -327,6 +331,10 @@ def compute_metrics(config: dict, context: dict, include_sensitivity: bool = Tru
             "formulas": {"param_sources": sources},
             "sensitivity": None,
         }
+        metrics["trace_id"] = trace_id
+        metrics["provenance"] = provenance_mod.build_provenance(config, context, metrics, trace_id)
+        metrics["data_quality"]["provenance_valid"] = metrics["provenance"]["validation"]["valid"]
+        return metrics
 
     soiling = estimate_soiling(config, context, soiling_override_ratio=soiling_override_ratio)
 
@@ -449,4 +457,7 @@ def compute_metrics(config: dict, context: dict, include_sensitivity: bool = Tru
     else:
         metrics["sensitivity"] = None
 
+    metrics["trace_id"] = trace_id
+    metrics["provenance"] = provenance_mod.build_provenance(config, context, metrics, trace_id)
+    metrics["data_quality"]["provenance_valid"] = metrics["provenance"]["validation"]["valid"]
     return metrics

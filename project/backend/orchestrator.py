@@ -8,6 +8,7 @@ from pathlib import Path
 import agents
 import llm
 from agent_team import AGENT_TEAM_META, finalize_decision, run_team, to_speak_event
+from data_sources import provenance as provenance_mod
 from data_sources.health import update_health as ds_update_health
 from mcp_client import MCPClient
 from weather import fetch_context, demo_context
@@ -57,8 +58,10 @@ def _agent_input_event(agent: str, metrics: dict) -> dict:
 
 async def stream_decision(overrides: dict | None = None):
     config = load_config(overrides)
+    trace_id = provenance_mod.new_trace_id()
     yield envelope(
         "session_start",
+        trace_id=trace_id,
         site=config["site"],
         economics=config["economics"],
         agents=[{"id": k, "name": v["name"], "goal": v["goal"]} for k, v in AGENT_TEAM_META.items()],
@@ -121,6 +124,8 @@ async def stream_decision(overrides: dict | None = None):
                 loss_pct=config["economics"].get("pvgis_loss_pct", 10.0),
             )
 
+        if isinstance(context, dict):
+            context["trace_id"] = trace_id
         if mcp:
             t0 = time.time()
             metrics = await asyncio.to_thread(
@@ -153,7 +158,7 @@ async def stream_decision(overrides: dict | None = None):
         air=metrics["soiling"],
         data_quality=metrics["data_quality"],
     )
-    yield envelope("decision_snapshot", metrics=metrics)
+    yield envelope("decision_snapshot", metrics=metrics, trace_id=trace_id)
 
     # P0-1 修复：数据不足时在 Agent 团队执行前短路，
     # 避免 Agent 把 None 当 0 输出"具备作业窗口/损失 None%"等误导结论
@@ -186,6 +191,7 @@ async def stream_decision(overrides: dict | None = None):
         meta = AGENT_TEAM_META.get(res["agent_name"], {})
         yield envelope(
             "agent_result",
+            trace_id=trace_id,
             agent=res["agent_name"],
             role=res.get("role") or meta.get("name"),
             goal=res.get("goal") or meta.get("goal"),
@@ -202,6 +208,7 @@ async def stream_decision(overrides: dict | None = None):
                 "confidence": res.get("confidence"),
                 "veto_type": res.get("veto_type"),
                 "inputs_read": res.get("inputs_read"),
+                "evidence_refs": res.get("evidence_refs"),
             },
         )
         yield to_speak_event(res)
@@ -211,6 +218,7 @@ async def stream_decision(overrides: dict | None = None):
         yield envelope("critic_issues", issues=team["critic_issues"])
     yield envelope(
         "agent_decision",
+        trace_id=trace_id,
         final_action=team["final_action"],
         veto_applied=team["veto_applied"],
         llm_enhanced=team["llm_enhanced"],
@@ -219,7 +227,7 @@ async def stream_decision(overrides: dict | None = None):
     # 第一轮 Decision Agent 调整过决策时，metrics 已同步写回，
     # 补发快照保证前端 KPI/结论与 agent_decision 事件一致
     if metrics["decision"].get("agent_adjusted"):
-        yield envelope("decision_snapshot", metrics=metrics)
+        yield envelope("decision_snapshot", metrics=metrics, trace_id=trace_id)
 
     # 第二轮：旧协商层（可视化 + 仲裁）。若 Safety Agent 已否决，直接输出否决结论，不再进入仲裁。
     forced = False
@@ -286,11 +294,12 @@ async def stream_decision(overrides: dict | None = None):
                 first_round_action=team["final_action"],
                 revision_attempted=True,
             )
-            yield envelope("decision_snapshot", metrics=metrics)
+            yield envelope("decision_snapshot", metrics=metrics, trace_id=trace_id)
             # P0-7 修复：第二轮修订决策后，补发 agent_decision 更新事件，
             # 保证前端/报告与最终 metrics 一致（事件值取自终审合并器，与 final 同源）
             yield envelope(
                 "agent_decision",
+                trace_id=trace_id,
                 final_action=finalized["final_action"],
                 veto_applied=finalized["veto_applied"],
                 llm_enhanced=team["llm_enhanced"],
@@ -344,9 +353,10 @@ async def stream_decision(overrides: dict | None = None):
     if finalized["gate_reasons"]:
         # 终审阻断时（如修订后的 clean 被安全/高危复查降级），补发快照与
         # 决策事件，保证前端所有模块与最终业务数据一致
-        yield envelope("decision_snapshot", metrics=metrics)
+        yield envelope("decision_snapshot", metrics=metrics, trace_id=trace_id)
         yield envelope(
             "agent_decision",
+            trace_id=trace_id,
             final_action=finalized["final_action"],
             veto_applied=finalized["veto_applied"],
             llm_enhanced=team["llm_enhanced"],
@@ -367,6 +377,7 @@ async def stream_decision(overrides: dict | None = None):
     )
     yield envelope(
         "final",
+        trace_id=trace_id,
         metrics=metrics,
         forced=forced,
         mode=llm.mode(),

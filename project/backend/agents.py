@@ -2,6 +2,7 @@ import time
 
 from kb.retriever import retrieve
 from safety_checks import check_interval, check_weather
+from data_sources.provenance import KNOWN_FORMULAS
 
 KB_QUERY = {
     "weather": "风速 降水 高处作业 清洗窗口 天气",
@@ -378,6 +379,32 @@ def apply_partial(m: dict, config: dict) -> dict:
         "economics_ok": net > 0,
         "reason": reason,
     }
+    # Prompt 2A：第二轮分区修订保留第一轮证据链，并追加分区净收益溯源（不丢失来源）
+    prov = dict(m.get("provenance") or {})
+    if prov:
+        derived = list(prov.get("derived") or [])
+        derived.append({
+            "field": "economics.net_gain",
+            "value": net,
+            "unit": "元",
+            "formula_id": "F-PARTIAL-NET",
+            "formula": KNOWN_FORMULAS["F-PARTIAL-NET"],
+            "revision": "second_round_partial",
+            "inputs": [{"name": "horizon_revenue", "value": round(horizon_revenue, 0), "unit": "元", "ref": None}],
+            "params": [
+                {"name": "cleaning_cost", "value": cost, "ref": "PARAM-cleaning_cost"},
+                {"name": "scope_ratio", "value": int(ratio * 100), "ref": "PARAM-partial_min_ratio"},
+            ],
+            "sources": [],
+        })
+        prov["derived"] = derived
+        prov["revision"] = {
+            "stage": "second_round_partial",
+            "note": "第二轮分区清洗修订：保留第一轮来源与参数台账，追加分区净收益溯源",
+            "scope_ratio": int(ratio * 100),
+            "formula_id": "F-PARTIAL-NET",
+        }
+        updated["provenance"] = prov
     return updated
 
 
@@ -394,4 +421,11 @@ def defer_plan(m: dict, config: dict) -> dict:
             else "天气窗口不满足，预报期内暂无安全作业窗口，持续监测后复评"
         ),
     }
+    prov = dict(m.get("provenance") or {})
+    if prov:
+        prov["revision"] = {
+            "stage": "second_round_defer",
+            "note": "天气窗口不满足，延后复评；数据来源与参数台账沿用第一轮",
+        }
+        updated["provenance"] = prov
     return updated

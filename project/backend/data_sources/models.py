@@ -1,3 +1,4 @@
+import hashlib
 from datetime import datetime, timezone
 
 
@@ -7,6 +8,12 @@ def now_iso() -> str:
 
 DATA_KINDS = ("forecast", "historical", "user_input", "simulation")
 STATUSES = ("ok", "cached", "error")
+
+
+def gen_source_id(source: str, data_type: str, valid_time, fetched_at: str) -> str:
+    """稳定来源标识：同一 source/data_type/valid_time/fetched_at 生成同一 ID，便于证据引用。"""
+    raw = f"{source}|{data_type}|{valid_time}|{fetched_at}".encode("utf-8")
+    return f"SRC-{data_type}-{hashlib.md5(raw).hexdigest()[:8]}"
 
 
 def make_record(
@@ -23,13 +30,20 @@ def make_record(
     is_simulated: bool = False,
     is_cached: bool = False,
     error_message: str | None = None,
+    source_id: str | None = None,
+    trace_id: str | None = None,
+    is_expired: bool = False,
+    verified: bool = False,
+    verification_status: str | None = None,
 ) -> dict:
     if data_kind not in DATA_KINDS:
         raise ValueError(f"未知数据类型 data_kind: {data_kind}")
     if status not in STATUSES:
         raise ValueError(f"未知状态 status: {status}")
+    fetched = fetched_at or now_iso()
     return {
         "source": source,
+        "source_id": source_id or gen_source_id(source, data_type, valid_time, fetched),
         "data_type": data_type,
         "data_kind": data_kind,
         "latitude": round(float(latitude), 4),
@@ -37,11 +51,15 @@ def make_record(
         "value": value,
         "unit": unit,
         "valid_time": valid_time,
-        "fetched_at": fetched_at or now_iso(),
+        "fetched_at": fetched,
         "status": status,
         "is_simulated": is_simulated,
         "is_cached": is_cached,
         "error_message": error_message,
+        "trace_id": trace_id,
+        "is_expired": is_expired,
+        "verified": verified,
+        "verification_status": verification_status or ("verified" if verified else "unverified"),
     }
 
 
