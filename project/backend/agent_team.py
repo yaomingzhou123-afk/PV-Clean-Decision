@@ -174,15 +174,41 @@ _EVIDENCE_PROVENANCE_REF = {
 }
 
 
-def _num_close(a, b):
-    if a is None or b is None:
-        return None
-    if isinstance(a, (int, float)) and isinstance(b, (int, float)) and not isinstance(a, bool) and not isinstance(b, bool):
-        try:
-            return abs(float(a) - float(b)) <= max(0.5, abs(float(b)) * 0.01)
-        except (TypeError, ValueError):
-            return False
-    return str(a) == str(b)
+# 各 evidence 指标的合理绝对容差（依据 Agent 报告值的实际精度：金额整数元、电量两位小数、百分比百分点等）。
+# 不使用全局 1% 相对容差，避免放过被篡改的金额/电量。
+_EVIDENCE_ABS_TOL = {
+    "net_gain": 0.5, "horizon_revenue": 0.5, "cleaning_cost": 0.5, "downtime_loss": 0.5,
+    "theory_mwh_day": 0.05, "recoverable_mwh_day": 0.05,
+    "loss_pct": 0.05, "soiling_loss_pct": 0.05, "soiling_loss": 0.05,
+    "pm10": 0.5, "pm2_5": 0.5, "days_since_clean": 0.5,
+    "rain_next48": 0.1, "wind_max": 0.1, "avg_irradiance": 0.05, "best_irradiance": 0.05,
+    "payback_days": 0.05, "scope_ratio": 0.5,
+}
+_EVIDENCE_REL_TOL = 1e-9
+
+
+def _compare_evidence_value(metric: str | None, reported, canonical) -> str:
+    """返回 'verified' | 'mismatch' | 'unverifiable'。
+
+    缺失（None）/非数值/NaN 一律 unverifiable（不得视为通过）；字符串类指标（如
+    theoretical_source、final_action）要求完全相等。容差按指标精度严格设定。
+    """
+    if reported is None or canonical is None:
+        return "unverifiable"
+    if isinstance(canonical, str) or isinstance(reported, str):
+        return "verified" if str(reported) == str(canonical) else "mismatch"
+    if isinstance(reported, bool) or isinstance(canonical, bool):
+        return "verified" if bool(reported) == bool(canonical) else "mismatch"
+    try:
+        a, b = float(reported), float(canonical)
+    except (TypeError, ValueError):
+        return "unverifiable"
+    if a != a or b != b:  # NaN
+        return "unverifiable"
+    tol = _EVIDENCE_ABS_TOL.get(metric, 0.0)
+    if abs(a - b) <= max(tol, abs(b) * _EVIDENCE_REL_TOL) + 1e-9:
+        return "verified"
+    return "mismatch"
 
 
 def _evidence_prov_ref(metric: str | None, provenance: dict) -> str | None:
@@ -205,10 +231,13 @@ def _evidence_prov_ref(metric: str | None, provenance: dict) -> str | None:
 def verify_evidence_values(results: list, metrics: dict) -> dict:
     """M1：逐值核验每条 evidence 的数值是否等于 canonical metrics，并关联 provenance 引用。
 
-    不仅校验来源存在，还校验"报告值 == metrics 计算值"，未映射指标记入 unmapped（不误判为错误）。
+    明确三态：verified（匹配）/ mismatch（不匹配）/ unverifiable（缺失报告值、缺失 canonical 值或类型不可比）。
+    - 缺失值不再被误判为通过：映射指标出现 unverifiable 时该 Agent 记 evidence_value_ok=False，整体 invalid。
+    - unmapped（无对应 metrics 的派生聚合项，如 issues_found）不计为失败。
     """
     prov = metrics.get("provenance") or {}
     mismatches: list = []
+    unverifiable: list = []
     unmapped: list = []
     checked = 0
     for r in results or []:
@@ -218,20 +247,33 @@ def verify_evidence_values(results: list, metrics: dict) -> dict:
             ev["provenance_ref"] = _evidence_prov_ref(metric, prov)
             getter = _EVIDENCE_METRIC_GETTERS.get(metric)
             if getter is None:
+                ev["value_status"] = "unmapped"
                 ev["value_verified"] = None
                 unmapped.append({"agent": r.get("agent_name"), "metric": metric})
                 continue
             canonical = getter(metrics)
-            match = _num_close(ev.get("value"), canonical)
             ev["canonical_value"] = canonical
-            ev["value_verified"] = match
+            status = _compare_evidence_value(metric, ev.get("value"), canonical)
+            ev["value_status"] = status
+            ev["value_verified"] = (status == "verified")
             checked += 1
-            if match is False:
+            if status == "mismatch":
                 ok = False
                 mismatches.append({"agent": r.get("agent_name"), "metric": metric,
                                    "reported": ev.get("value"), "canonical": canonical})
+            elif status == "unverifiable":
+                ok = False
+                unverifiable.append({"agent": r.get("agent_name"), "metric": metric,
+                                     "reported": ev.get("value"), "canonical": canonical,
+                                     "reason": "missing_or_noncomparable_value"})
         r["evidence_value_ok"] = ok
-    return {"valid": not mismatches, "mismatches": mismatches, "unmapped": unmapped, "checked": checked}
+    return {
+        "valid": (not mismatches and not unverifiable),
+        "mismatches": mismatches,
+        "unverifiable": unverifiable,
+        "unmapped": unmapped,
+        "checked": checked,
+    }
 
 
 def _agent_evidence_refs(metrics: dict, agent_name: str | None) -> list:
@@ -580,7 +622,8 @@ def _rule_critic_checks(metrics: dict, agent_results: list) -> list:
     # M1：Agent evidence 报告值与 canonical metrics 不一致 → 规则事实类高危（可核对、非推测）
     for r in agent_results:
         if r.get("evidence_value_ok") is False:
-            wrong = [ev for ev in (r.get("evidence") or []) if ev.get("value_verified") is False]
+            wrong = [ev for ev in (r.get("evidence") or [])
+                     if ev.get("value_status") in ("mismatch", "unverifiable") or ev.get("value_verified") is False]
             detail = "、".join(f"{ev.get('metric')}={ev.get('value')}≠{ev.get('canonical_value')}" for ev in wrong[:3])
             issues.append({
                 "agent": r["agent_name"],
