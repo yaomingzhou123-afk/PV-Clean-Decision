@@ -24,6 +24,28 @@ AIR_UNITS = {"pm10": "μg/m³", "pm2_5": "μg/m³", "dust": "μg/m³"}
 
 IRRADIANCE_METHOD = "clear_sky_estimate(date,lat,cloud)"
 
+# 站点坐标缺 PM10 时的邻近城市监测站（如实标注"非本站坐标，最近城市监测点"）
+_NEARBY_STATIONS = [
+    (44.14, 87.18, "昌吉市"),
+    (43.91, 87.32, "乌鲁木齐市"),
+]
+
+
+def _parse_air(data: dict) -> dict:
+    pollutants = (data or {}).get("pollutants") or []
+    values = {}
+    for item in pollutants:
+        if not isinstance(item, dict):
+            continue
+        c = str(item.get("code") or "").lower()
+        conc = item.get("concentration")
+        val = _f(conc.get("value")) if isinstance(conc, dict) else None
+        if val is None:
+            val = _f(item.get("value"))
+        if c and val is not None:
+            values[c] = val
+    return values
+
 
 def _base() -> str:
     return (os.getenv("QWEATHER_HOST") or "https://devapi.qweather.com").rstrip("/")
@@ -143,22 +165,27 @@ async def get_air(lat: float, lng: float) -> dict:
     if code is not None and str(code) != "200":
         return {"record": error_record(SOURCE_AIR, DATA_TYPE_AIR, DATA_KIND, lat, lng, f"QWeather code={code}"), "air": None}
 
-    pollutants = (data or {}).get("pollutants") or []
-    values = {}
-    for item in pollutants:
-        if not isinstance(item, dict):
-            continue
-        c = str(item.get("code") or "").lower()
-        conc = item.get("concentration")
-        val = _f(conc.get("value")) if isinstance(conc, dict) else None
-        if val is None:
-            val = _f(item.get("value"))
-        if c and val is not None:
-            values[c] = val
+    values = _parse_air(data)
     pm10 = values.get("pm10")
+    station_note = None
     if pm10 is None:
-        return {"record": error_record(SOURCE_AIR, DATA_TYPE_AIR, DATA_KIND, lat, lng, "接口返回但 PM10 无有效值"), "air": None}
+        # 站点坐标无 PM10（部分区域站点不报）：取邻近城市监测站，并如实标注"非本站坐标"
+        for nlat, nlng, name in _NEARBY_STATIONS:
+            nd, nerr = await fetch_json(f"{_base()}/airquality/v1/current/{nlat}/{nlng}", params, source=SOURCE_AIR, data_kind=DATA_KIND)
+            if nerr:
+                continue
+            nvals = _parse_air(nd)
+            if nvals.get("pm10") is not None:
+                pm10 = nvals["pm10"]
+                if values.get("pm2p5") is None and nvals.get("pm2p5") is not None:
+                    values["pm2p5"] = nvals["pm2p5"]
+                station_note = f"{name}（邻近城市监测站，非本站坐标）"
+                break
+    if pm10 is None:
+        return {"record": error_record(SOURCE_AIR, DATA_TYPE_AIR, DATA_KIND, lat, lng, "接口返回但 PM10 无有效值（本站与邻近站点均缺失）"), "air": None}
     air = {"pm10": pm10, "pm2_5": values.get("pm2p5") or values.get("pm25"), "dust": values.get("dust"), "basis": "air_now_v1"}
+    if station_note:
+        air["pm10_station"] = station_note
     meta = (data or {}).get("metadata") or {}
     record = make_record(
         source=SOURCE_AIR,

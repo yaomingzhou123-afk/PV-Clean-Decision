@@ -131,3 +131,38 @@ def test_error_message_does_not_leak_key(monkeypatch):
     monkeypatch.setattr(qweather_source, "fetch_json", fake_boom)
     out = asyncio.run(qweather_source.get_forecast(44.0, 87.0))
     assert "SECRET_KEY_123" not in (out["record"].get("error_message") or "")
+
+
+def test_air_nearby_station_fallback(monkeypatch):
+    """站点坐标缺 PM10 时自动取邻近城市监测站，并标注"非本站坐标"；两处都缺才报错。"""
+
+    async def fake(url, params, source, data_kind, timeout=None, retries=None):
+        if "/airquality/v1/current/44.0/87.0" in url:
+            return {"metadata": {"pubTime": "t"},
+                    "pollutants": [{"code": "pm2p5", "concentration": {"value": 8.0}}]}, None
+        if "/airquality/v1/current/44.14/87.18" in url:  # 昌吉（邻近站）
+            return {"metadata": {"pubTime": "t"},
+                    "pollutants": [
+                        {"code": "pm10", "concentration": {"value": 95.0}},
+                        {"code": "pm2p5", "concentration": {"value": 12.0}},
+                    ]}, None
+        return None, "unexpected"
+
+    monkeypatch.setenv("QWEATHER_API_KEY", "test-key")
+    monkeypatch.setattr(qweather_source, "fetch_json", fake)
+    out = asyncio.run(qweather_source.get_air(44.0, 87.0))
+    assert out["air"]["pm10"] == 95.0
+    assert out["air"]["pm2_5"] == 8.0
+    assert "邻近城市监测站" in out["air"]["pm10_station"]
+    assert out["air"]["pm10_station"].startswith("昌吉市")
+
+
+def test_air_no_pm10_anywhere_fails_honestly(monkeypatch):
+    async def fake(url, params, source, data_kind, timeout=None, retries=None):
+        return {"metadata": {}, "pollutants": [{"code": "pm2p5", "concentration": {"value": 8.0}}]}, None
+
+    monkeypatch.setenv("QWEATHER_API_KEY", "test-key")
+    monkeypatch.setattr(qweather_source, "fetch_json", fake)
+    out = asyncio.run(qweather_source.get_air(44.0, 87.0))
+    assert out["air"] is None
+    assert "PM10 无有效值" in (out["record"].get("error_message") or "")
