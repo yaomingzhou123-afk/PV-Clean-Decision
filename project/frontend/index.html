@@ -611,9 +611,9 @@
         <label>数据模式</label>
         <select id="scenario">
           <option value="demo">演示样例（离线可用）</option>
-          <option value="live">实时公开数据（Open-Meteo / PVGIS）</option>
+          <option value="live">实时接口（国内：和风天气 / 或 Open-Meteo、PVGIS）</option>
         </select>
-        <div class="hint-line">演示样例使用内置数据，现场演示建议选它；实时模式调用公开接口，受网络影响。</div>
+        <div class="hint-line">演示样例使用内置数据（完全离线，最稳，评委演示建议用它）；实时接口按服务器配置取数（可配国内和风天气，无需翻墙），受网络影响。</div>
         <button class="run" id="run">运行决策</button>
         <div class="site" id="siteInfo">加载站点信息…</div>
       </div>
@@ -642,7 +642,7 @@
 
   <section class="charts">
     <div class="panel chart-box">
-      <h3>未来三天辐照与降水 <small>Open-Meteo</small></h3>
+      <h3>未来三天辐照与降水 <small>预报数据</small></h3>
       <svg id="chartIrr" viewBox="0 0 520 170" preserveAspectRatio="xMidYMid meet"></svg>
       <div class="legend">
         <span><i style="background:#f5b544"></i>辐照 kWh/m²</span>
@@ -1226,7 +1226,7 @@ function buildReport(m, s) {
   lines.push("- 生成时间：" + new Date().toLocaleString("zh-CN"));
   lines.push("- 站点：" + (s.site.name || "--") + "（" + (s.site.lat) + ", " + (s.site.lng) + "）");
   lines.push("- 装机容量：" + s.site.capacity_mw + " MW");
-  lines.push("- 数据模式：" + (s.scenario === "demo" ? "演示样例（离线）" : "实时公开数据"));
+  lines.push("- 数据模式：" + (s.scenario === "demo" ? "演示样例（离线）" : "实时接口"));
   lines.push("- 数据质量：" + (m.data_quality.overall_quality || "--") + "，拉取时间 " + (m.data_quality.fetched_at || "--"), "");
   lines.push("## 一、决策结论", "");
   lines.push("- 结论：**" + actionLabel(d.action) + "**" + (e.scope === "partial" ? "（分区 " + e.scope_ratio + "%）" : "（全站）"));
