@@ -88,6 +88,26 @@ FIELD_UNITS = {
     "downtime_loss": "元",
 }
 
+# 输入字段应关联的来源数据类型（防止把数字挂到错误来源记录上）
+INPUT_SOURCE_TYPE = {
+    "pm10": "air_quality_forecast",
+    "pm2_5": "air_quality_forecast",
+    "dust": "air_quality_forecast",
+    "avg_irradiance": "weather_forecast",
+    "E_d": "solar_resource_historical",
+}
+
+# 关键派生字段的必要输入 / 参数 / 来源引用（强制校验，防止"数字无来源、引用缺失"）
+REQUIRED_DERIVED = {
+    "soiling.loss_ratio": {"inputs": ("pm10", "days_since_clean"), "params": ("base_rate_per_day", "pm10_factor", "max_loss"), "require_source": True, "metric_path": ("soiling", "loss_ratio")},
+    "economics.theory_mwh_day": {"inputs": (), "params": ("capacity_mw",), "require_source": True, "metric_path": ("economics", "theory_mwh_day")},
+    "economics.recoverable_mwh_day": {"inputs": ("theory_mwh_day", "loss_ratio"), "params": ("recovery_efficiency",), "require_source": False, "metric_path": ("economics", "recoverable_mwh_day")},
+    "economics.daily_revenue": {"inputs": ("recoverable_mwh_day",), "params": ("price_per_kwh",), "require_source": False, "metric_path": ("economics", "daily_revenue")},
+    "economics.horizon_revenue": {"inputs": ("daily_revenue",), "params": ("horizon_days",), "require_source": False, "metric_path": ("economics", "horizon_revenue")},
+    "economics.downtime_loss": {"inputs": ("theory_mwh_day",), "params": ("downtime_hours", "price_per_kwh"), "require_source": False, "metric_path": ("economics", "downtime_loss")},
+    "economics.net_gain": {"inputs": ("horizon_revenue", "downtime_loss"), "params": ("cleaning_cost",), "require_source": False, "metric_path": ("economics", "net_gain")},
+}
+
 _SECRET_PATTERNS = [
     re.compile(r"sk-[A-Za-z0-9_\-]{8,}"),
     re.compile(r"gh[pousr]_[A-Za-z0-9]{10,}"),
@@ -102,21 +122,28 @@ def new_trace_id(prefix: str = "TRC") -> str:
     return f"{prefix}-{ts}-{uuid.uuid4().hex[:8]}"
 
 
-def _is_expired(record: dict) -> bool:
-    """过期/不可用判定：错误记录或空值视为不可用；缓存数据超过 TTL、任意数据超过 2×TTL 视为过期。"""
-    if record.get("status") == "error" or record.get("value") is None:
-        return True
+def _time_status(record: dict) -> dict:
+    """采集时间有效性判定。
+    缺失 / 格式非法 / 无时区（naive）/ 未来时间（时钟异常）→ invalid（绝不判定为 fresh）；
+    超过缓存 TTL 或 2×TTL → stale。返回 {state, time_valid, reason}。
+    """
     fetched = record.get("fetched_at")
+    if not fetched or not isinstance(fetched, str):
+        return {"state": "invalid", "time_valid": False, "reason": "缺少 fetched_at"}
     try:
         t = datetime.fromisoformat(fetched)
-        age = (datetime.now(t.tzinfo) - t).total_seconds()
     except (TypeError, ValueError):
-        return False
+        return {"state": "invalid", "time_valid": False, "reason": "fetched_at 格式非法"}
+    if t.tzinfo is None:
+        return {"state": "invalid", "time_valid": False, "reason": "fetched_at 缺少时区"}
+    age = (datetime.now(t.tzinfo) - t).total_seconds()
+    if age < -300:
+        return {"state": "invalid", "time_valid": False, "reason": "fetched_at 位于未来（时钟异常）"}
     if record.get("is_cached") and age > DS_CACHE_TTL:
-        return True
+        return {"state": "stale", "time_valid": True, "reason": "缓存超过 TTL"}
     if age > 2 * DS_CACHE_TTL:
-        return True
-    return False
+        return {"state": "stale", "time_valid": True, "reason": "数据超过 2×TTL"}
+    return {"state": "fresh", "time_valid": True, "reason": "新鲜"}
 
 
 def assign_source_ids(records: list, trace_id: str | None = None) -> list:
@@ -133,13 +160,22 @@ def assign_source_ids(records: list, trace_id: str | None = None) -> list:
         if not r.get("source_id"):
             r["source_id"] = f"SRC-unknown-{i}"
         r["trace_id"] = trace_id
-        r["is_expired"] = _is_expired(r)
+        ts = _time_status(r)
+        r["time_status"] = ts["state"]
+        r["time_reason"] = ts["reason"]
+        r["time_valid"] = ts["time_valid"]
         if r.get("status") == "error" or r.get("value") is None:
             r["freshness"] = "unusable"
-        elif r["is_expired"]:
+            r["is_expired"] = True
+        elif not ts["time_valid"]:
+            r["freshness"] = "invalid"
+            r["is_expired"] = True
+        elif ts["state"] in ("stale", "expired"):
             r["freshness"] = "stale"
+            r["is_expired"] = True
         else:
             r["freshness"] = "fresh"
+            r["is_expired"] = False
         out.append(r)
     return out
 
@@ -186,18 +222,43 @@ def build_param_ledger(config: dict) -> dict:
     return ledger
 
 
-def _ref_source(sources: list, data_type: str):
-    for s in sources:
-        if s.get("data_type") == data_type and not s.get("is_expired"):
+def _pick_source(sources: list, data_type: str, source_hint=None, fetched_hint=None, quality_hint=None):
+    """按**实际参与计算的数据记录**精确匹配 source_id，避免简单取同类型第一条。
+
+    匹配优先级：source+fetched 精确 → fetched 精确 → source 精确 → quality 映射（demo/fallback→simulation，live→forecast）→ 非过期兜底。
+    """
+    candidates = [s for s in sources if s.get("data_type") == data_type]
+    if not candidates:
+        return None
+    if source_hint:
+        for s in candidates:
+            if s.get("source") == source_hint and (not fetched_hint or s.get("fetched_at") == fetched_hint):
+                return s.get("source_id")
+    if fetched_hint:
+        for s in candidates:
+            if s.get("fetched_at") == fetched_hint:
+                return s.get("source_id")
+    if source_hint:
+        for s in candidates:
+            if s.get("source") == source_hint:
+                return s.get("source_id")
+    if quality_hint:
+        want_kind = "simulation" if quality_hint in ("demo", "fallback") else "forecast"
+        for s in candidates:
+            if s.get("data_kind") == want_kind:
+                return s.get("source_id")
+    for s in candidates:
+        if not s.get("is_expired"):
             return s.get("source_id")
-    for s in sources:
-        if s.get("data_type") == data_type:
-            return s.get("source_id")
-    return None
+    return candidates[0].get("source_id")
 
 
-def build_derived(metrics: dict, config: dict, sources: list) -> list:
-    """为污损率、发电量、净收益等派生字段生成结构化溯源：公式ID + 输入字段 + 参数引用 + 来源ID。"""
+def build_derived(metrics: dict, config: dict, sources: list, context: dict | None = None) -> list:
+    """为污损率、发电量、净收益等派生字段生成结构化溯源：公式ID + 输入字段 + 参数引用 + 来源ID。
+
+    来源引用按 context 中**实际使用的数据记录**精确匹配（同类型多条时不取第一条盲选）。
+    """
+    context = context or {}
     soiling = metrics.get("soiling") or {}
     econ = metrics.get("economics") or {}
     site = config.get("site") or {}
@@ -205,9 +266,13 @@ def build_derived(metrics: dict, config: dict, sources: list) -> list:
     econ_cfg = config.get("economics") or {}
     derived = []
 
-    weather_src = _ref_source(sources, "weather_forecast")
-    air_src = _ref_source(sources, "air_quality_forecast")
-    pvgis_src = _ref_source(sources, "solar_resource_historical")
+    weather_hint = context.get("forecast") or {}
+    air_hint = context.get("air") or {}
+    weather_src = _pick_source(sources, "weather_forecast", weather_hint.get("source"),
+                               weather_hint.get("fetched_at"), weather_hint.get("quality"))
+    air_src = _pick_source(sources, "air_quality_forecast", air_hint.get("source"),
+                           air_hint.get("fetched_at"), air_hint.get("quality"))
+    pvgis_src = _pick_source(sources, "solar_resource_historical", source_hint="pvgis")
 
     if soiling.get("loss_ratio") is not None:
         derived.append({
@@ -372,6 +437,47 @@ def sanitize_secrets(obj):
     return obj
 
 
+def _check_required_derived(metrics: dict, derived: list, source_ids: set, has_sources: bool) -> list:
+    """强制检查关键派生字段是否具备必要输入、参数与来源引用（不能只校验"已存在引用"是否合法）。"""
+    errors = []
+    by_field = {}
+    for d in derived:
+        f = d.get("field")
+        if not f:
+            continue
+        if f in REQUIRED_DERIVED and d.get("revision"):
+            continue  # 修订条目单独记录，不覆盖首轮主条目
+        if f not in by_field:
+            by_field[f] = d
+    for field, spec in REQUIRED_DERIVED.items():
+        sec, key = spec["metric_path"]
+        val = (metrics.get(sec) or {}).get(key)
+        if val is None:
+            continue  # 该字段本次未计算（如数据不足），无需溯源
+        d = by_field.get(field)
+        if d is None:
+            errors.append(f"关键派生字段 {field} 缺失溯源记录")
+            continue
+        inputs = d.get("inputs") or []
+        input_names = {i.get("name") for i in inputs}
+        if field == "economics.theory_mwh_day" and not ({"E_d", "avg_irradiance"} & input_names):
+            errors.append(f"{field} 缺少必要输入（E_d 或 avg_irradiance）")
+        for req in spec["inputs"]:
+            if req not in input_names:
+                errors.append(f"{field} 缺少必要输入 {req}")
+        param_names = {p.get("name") for p in (d.get("params") or [])}
+        for req in spec["params"]:
+            if req not in param_names:
+                errors.append(f"{field} 缺少必要参数 {req}")
+        if has_sources and spec["require_source"] and not (d.get("sources")):
+            errors.append(f"{field} 缺少来源引用")
+        if has_sources:
+            for inp in inputs:
+                if not inp.get("ref"):
+                    errors.append(f"{field} 输入 {inp.get('name')} 缺少来源引用 ref")
+    return errors
+
+
 def validate(metrics: dict, provenance: dict) -> dict:
     """provenance_validator：校验来源ID、字段关联、单位、时间、公式、参数引用是否合法。"""
     errors = []
@@ -380,6 +486,7 @@ def validate(metrics: dict, provenance: dict) -> dict:
     ledger = provenance.get("params") or {}
     derived = provenance.get("derived") or []
     source_ids = {s.get("source_id") for s in sources if s.get("source_id")}
+    src_type = {s.get("source_id"): s.get("data_type") for s in sources if s.get("source_id")}
     param_ids = set(ledger.keys())
     derived_fields = {d.get("field") for d in derived if d.get("field")}
 
@@ -393,10 +500,12 @@ def validate(metrics: dict, provenance: dict) -> dict:
             errors.append(f"{sid} status 非法：{s.get('status')}")
         if not s.get("fetched_at"):
             errors.append(f"{sid} 缺少采集时间 fetched_at")
+        if s.get("time_valid") is False:
+            errors.append(f"{sid} 采集时间无效（{s.get('time_reason') or 'invalid'}），不得视为 fresh，关键数据场景阻止 clean")
         if s.get("status") != "error" and not s.get("valid_time"):
             warnings.append(f"{sid} 缺少有效时间 valid_time")
-        if s.get("is_expired"):
-            warnings.append(f"{sid} 数据已过期或不可用（freshness={s.get('freshness')}）")
+        if s.get("time_valid") is not False and s.get("freshness") == "stale":
+            warnings.append(f"{sid} 数据已过期（freshness=stale）")
         is_sim = bool(s.get("is_simulated"))
         dk = s.get("data_kind")
         if is_sim and dk != "simulation":
@@ -427,6 +536,10 @@ def validate(metrics: dict, provenance: dict) -> dict:
             ref = inp.get("ref")
             if ref and ref not in source_ids and ref not in param_ids and ref not in derived_fields:
                 errors.append(f"{field} 输入 {inp.get('name')} 引用无效来源 {ref}")
+            if ref in src_type:
+                exp_type = INPUT_SOURCE_TYPE.get(inp.get("name"))
+                if exp_type and src_type[ref] != exp_type:
+                    errors.append(f"{field} 输入 {inp.get('name')} 关联到错误来源类型（{src_type[ref]}，应为 {exp_type}）")
             exp = FIELD_UNITS.get(inp.get("name"))
             if exp and inp.get("unit") and inp.get("unit") != exp:
                 errors.append(f"{field} 输入 {inp.get('name')} 单位错误：{inp.get('unit')!r} 应为 {exp!r}")
@@ -435,12 +548,15 @@ def validate(metrics: dict, provenance: dict) -> dict:
             if ref and ref not in param_ids:
                 errors.append(f"{field} 参数 {p.get('name')} 引用无效 {ref}")
 
+    errors.extend(_check_required_derived(metrics, derived, source_ids, bool(sources)))
+
     leaked = _scan_secrets(provenance)
     if leaked:
         errors.append("证据记录中检测到疑似敏感信息（API Key/Token）：" + ", ".join(sorted(set(leaked))[:3]))
 
     return {
         "valid": not errors,
+        "critical": bool(errors),
         "errors": errors,
         "warnings": warnings,
         "checked_sources": len(sources),
@@ -453,7 +569,7 @@ def build_provenance(config: dict, context: dict, metrics: dict, trace_id: str |
     records = context.get("data_source_records") or []
     sources = assign_source_ids(records, trace_id)
     params = build_param_ledger(config)
-    derived = build_derived(metrics, config, sources)
+    derived = build_derived(metrics, config, sources, context)
     prov = {
         "trace_id": trace_id,
         "generated_at": now_iso(),

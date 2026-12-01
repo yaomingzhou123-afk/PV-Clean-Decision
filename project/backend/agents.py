@@ -390,7 +390,10 @@ def apply_partial(m: dict, config: dict) -> dict:
             "formula_id": "F-PARTIAL-NET",
             "formula": KNOWN_FORMULAS["F-PARTIAL-NET"],
             "revision": "second_round_partial",
-            "inputs": [{"name": "horizon_revenue", "value": round(horizon_revenue, 0), "unit": "元", "ref": None}],
+            "inputs": [
+                {"name": "horizon_revenue", "value": round(horizon_revenue, 0), "unit": "元", "ref": "economics.horizon_revenue"},
+                {"name": "downtime_loss", "value": round(downtime, 0), "unit": "元", "ref": "economics.downtime_loss"},
+            ],
             "params": [
                 {"name": "cleaning_cost", "value": cost, "ref": "PARAM-cleaning_cost"},
                 {"name": "scope_ratio", "value": int(ratio * 100), "ref": "PARAM-partial_min_ratio"},

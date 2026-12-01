@@ -37,15 +37,20 @@ def make_metrics(days=20, rain=0.0, wind=9.0, cleaning_cost=4000, pm10=135.0):
          "temp_max": 5.0, "temp_min": -2.0}
         for i in range(3)
     ]
+    ts = "2026-01-01T10:00:00+08:00"
     ctx = {
-        "forecast": {"days": days_list, "source": "demo", "quality": "demo", "fetched_at": "t"},
-        "air": {"pm10": pm10, "pm2_5": 24.0, "dust": 120.0, "source": "demo", "quality": "demo"},
+        "forecast": {"days": days_list, "source": "demo", "quality": "demo", "fetched_at": ts},
+        "air": {"pm10": pm10, "pm2_5": 24.0, "dust": 120.0, "source": "demo", "quality": "demo", "fetched_at": ts},
         "theoretical": None,
         "quality": "demo",
-        "fetched_at": "t",
+        "fetched_at": ts,
         "data_source_records": [
-            {"source": "demo-builtin", "data_kind": "simulation", "is_simulated": True,
-             "status": "ok", "fetched_at": "t", "valid_time": "演示 3 天"},
+            {"source": "demo-builtin", "data_type": "weather_forecast", "data_kind": "simulation",
+             "is_simulated": True, "status": "ok", "fetched_at": ts, "valid_time": "演示 3 天",
+             "value": {"days": 3}, "unit": {"irradiance": "kWh/m²", "rain": "mm", "wind": "m/s", "cloud": "%"}},
+            {"source": "demo-builtin", "data_type": "air_quality_forecast", "data_kind": "simulation",
+             "is_simulated": True, "status": "ok", "fetched_at": ts, "valid_time": "演示 48 小时",
+             "value": {"pm10": pm10}, "unit": {"pm10": "μg/m³", "pm2_5": "μg/m³", "dust": "μg/m³"}},
         ],
     }
     return compute_metrics(cfg, ctx), cfg
