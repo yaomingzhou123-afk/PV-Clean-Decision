@@ -7,7 +7,7 @@ from pathlib import Path
 
 import agents
 import llm
-from agent_team import AGENT_TEAM_META, run_team, to_speak_event
+from agent_team import AGENT_TEAM_META, finalize_decision, run_team, to_speak_event
 from data_sources.health import update_health as ds_update_health
 from mcp_client import MCPClient
 from weather import fetch_context, demo_context
@@ -216,6 +216,11 @@ async def stream_decision(overrides: dict | None = None):
         llm_enhanced=team["llm_enhanced"],
         decision_trace=team["decision_trace"],
     )
+    # 第一轮 Decision Agent 调整过决策时，metrics 已同步写回，
+    # 第一轮 Decision Agent 调整过决策时，metrics 已同步写回，
+    # 补发快照保证前端 KPI/结论与 agent_decision 事件一致
+    if metrics["decision"].get("agent_adjusted"):
+        yield envelope("decision_snapshot", metrics=metrics)
 
     # 第二轮：旧协商层（可视化 + 仲裁）。若 Safety Agent 已否决，直接输出否决结论，不再进入仲裁。
     forced = False
@@ -270,16 +275,27 @@ async def stream_decision(overrides: dict | None = None):
                 yield arb_evt
                 await asyncio.sleep(0.4)
                 metrics = agents.apply_partial(metrics, config)
-            yield envelope("decision_snapshot", metrics=metrics)
-            # P0-7 修复：第二轮修订决策后，补发 agent_decision 更新事件，
-            # 保证前端/报告与最终 metrics 一致
-            yield envelope(
-                "agent_decision",
-                final_action=metrics["decision"]["action"],
+            # 终审关卡：第二轮修订（defer/分区清洗）必须重新执行最终安全校验
+            # 与 Critic 高危审查，不得绕过第一轮安全否决与高危结论
+            finalized = finalize_decision(
+                metrics,
+                config,
+                agent_results=team["agent_results"],
                 veto_applied=team["veto_applied"],
                 llm_enhanced=team["llm_enhanced"],
                 decision_trace=team["decision_trace"],
+            )
+            yield envelope("decision_snapshot", metrics=metrics)
+            # P0-7 修复：第二轮修订决策后，补发 agent_decision 更新事件，
+            # 保证前端/报告与最终 metrics 一致（事件值取自终审合并器，与 final 同源）
+            yield envelope(
+                "agent_decision",
+                final_action=finalized["final_action"],
+                veto_applied=finalized["veto_applied"],
+                llm_enhanced=team["llm_enhanced"],
+                decision_trace=finalized["decision_trace"],
                 second_round_revision=True,
+                final_gate=finalized["gate_reasons"] or None,
             )
             yield envelope("round_start", round=3)
             await asyncio.sleep(0.3)
@@ -310,10 +326,31 @@ async def stream_decision(overrides: dict | None = None):
                 forced = not passed
             await asyncio.sleep(0.3)
 
-    # P0-7 修复：记录两轮决策，不再丢失第一轮 Decision Agent 的仲裁结果
+    # 唯一终审收口：所有路径（安全否决短路 / 无修订 / 第二轮修订）统一过
+    # finalize_decision。agent_execution.first_round_action 保留第一轮 Decision
+    # Agent 裁决；final_action 由合并器写回，与 metrics.decision.action 同源一致
     if metrics.get("agent_execution"):
         metrics["agent_execution"]["first_round_action"] = team["final_action"]
-        metrics["agent_execution"]["final_action"] = metrics["decision"]["action"]
+    finalized = finalize_decision(
+        metrics,
+        config,
+        agent_results=team["agent_results"],
+        veto_applied=team["veto_applied"],
+        llm_enhanced=team["llm_enhanced"],
+        decision_trace=team["decision_trace"],
+    )
+    if finalized["gate_reasons"]:
+        # 终审阻断时（如修订后的 clean 被安全/高危复查降级），补发快照与
+        # 决策事件，保证前端所有模块与最终业务数据一致
+        yield envelope("decision_snapshot", metrics=metrics)
+        yield envelope(
+            "agent_decision",
+            final_action=finalized["final_action"],
+            veto_applied=finalized["veto_applied"],
+            llm_enhanced=team["llm_enhanced"],
+            decision_trace=finalized["decision_trace"],
+            final_gate=finalized["gate_reasons"],
+        )
 
     logger.info(
         "决策完成：action=%s net_gain=%s quality=%s forced=%s",

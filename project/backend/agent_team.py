@@ -40,6 +40,11 @@ LLM_CRITIC_MAX_CALLS = 1
 
 _CONSERVATIVE_RANK = {"clean": 0, "hold": 1, "defer": 2, "insufficient_data": 3}
 
+# Safety 否决类型 → 最终决策动作（run_decision_agent 与 finalize_decision 共用）
+_VETO_ACTION_MAP = {"weather": "defer", "interval": "hold", "data_quality": "insufficient_data"}
+
+_ANALYSIS_AGENTS = ("weather", "soiling", "pv_performance", "economics", "safety")
+
 
 def _now() -> float:
     return round(time.time(), 3)
@@ -531,7 +536,7 @@ def run_decision_agent(metrics: dict, config: dict, agent_results: list) -> dict
     if safety and safety.get("recommendation") == "veto":
         veto_applied = True
         veto_type = safety.get("veto_type")
-        agent_action = {"weather": "defer", "interval": "hold", "data_quality": "insufficient_data"}.get(veto_type, "hold")
+        agent_action = _VETO_ACTION_MAP.get(veto_type, "hold")
     elif critic and critic.get("recommendation") == "reject":
         # P0-2 修复：Critic 高危 reject 阻止 clean 决策，降级为 hold
         if rule_action == "clean":
@@ -624,6 +629,22 @@ async def run_team(metrics: dict, config: dict) -> dict:
     results.append(decision_result)
     order.append("decision")
 
+    # 唯一决策出口（第一轮环节）：Decision Agent 裁决立即写回 metrics，
+    # 保证 agent_decision 事件、decision_snapshot 与 final 事件的决策一致，
+    # 不再出现 final_action=hold 而 metrics.decision.action=clean 的分叉
+    d = metrics["decision"]
+    if d.get("action") != final_action:
+        metrics["decision"] = {
+            **d,
+            "action": final_action,
+            "window": d.get("window") if final_action == "clean" else None,
+            "agent_adjusted": True,
+            "reason": (
+                f"Decision Agent 依据安全否决/Critic 审查将规则决策 {d.get('action')} "
+                f"调整为 {final_action}；原依据：{d.get('reason') or '--'}"
+            ),
+        }
+
     rule_issues = [i for i in critic_result.get("inputs_read", {}).keys()]
     high_issues = _rule_critic_checks(metrics, results[:-2]) + [i for i in (llm_issues or []) if i.get("severity") == "high"]
 
@@ -650,6 +671,100 @@ async def run_team(metrics: dict, config: dict) -> dict:
         and not veto_applied
         and metrics["decision"].get("action") in ("hold",)
         and (metrics.get("economics") or {}).get("net_gain") is not None,
+    }
+
+
+# ---------------------------------------------------------------------------
+# 8. 唯一最终决策合并器（决赛终审关卡）
+# ---------------------------------------------------------------------------
+
+def finalize_decision(
+    metrics: dict,
+    config: dict,
+    agent_results: list | None = None,
+    veto_applied: bool = False,
+    llm_enhanced: bool = False,
+    decision_trace: list | None = None,
+) -> dict:
+    """唯一最终决策出口：任何轮次产出的决策必须在此收口。
+
+    优先级（从高到低）：
+    1. Safety 否决：weather→defer、interval→hold、data_quality→insufficient_data，
+       第一轮已否决的直接继承；否则基于最新 metrics 复查，任何轮次不得翻案；
+    2. Critic 高危 reject：clean 必须降级为 hold（对修订后的 metrics 重跑规则审查，
+       第二轮修订不得绕过第一轮的高危审查结论）；
+    3. 第二轮修订决策 / 第一轮规则决策。
+
+    最终把终审动作写回 metrics["decision"]["action"]，并同步
+    metrics["agent_execution"]["final_action"]，保证 Agent 结论与最终业务数据一致：
+    final 事件、agent_decision 事件、decision_snapshot、agent_execution 四处同值。
+    """
+    d = metrics.get("decision") or {}
+    action = d.get("action", "hold")
+
+    gate_reasons: list[str] = []
+    inherited_veto = next(
+        (r for r in (agent_results or []) if r.get("agent_name") == "safety" and r.get("recommendation") == "veto"),
+        None,
+    )
+    safety_check = inherited_veto or run_safety_agent(metrics, config)
+    if safety_check.get("recommendation") == "veto":
+        mapped = _VETO_ACTION_MAP.get(safety_check.get("veto_type"), "hold")
+        veto_applied = True
+        if action != mapped:
+            action = mapped
+            gate_reasons.append(
+                f"终审安全否决（{safety_check.get('veto_type')}）最高优先级，决策改为 {mapped}"
+            )
+    elif action == "clean":
+        # clean 必须重新通过 Critic 高危审查：
+        # 1) 继承第一轮 Critic 的高危结论（第二轮仲裁不得绕过第一轮的高危审查）；
+        # 2) 基于修订后的 metrics 重跑规则审查（修订引入的新问题同样拦截）。
+        first_round_issues = (metrics.get("agent_execution") or {}).get("critic_issues") or []
+        high_inherited = [i for i in first_round_issues if i.get("severity") == "high"]
+        review_targets = [r for r in (agent_results or []) if r.get("agent_name") in _ANALYSIS_AGENTS]
+        if not review_targets:
+            review_targets = [safety_check]
+        high_recheck = [i for i in _rule_critic_checks(metrics, review_targets) if i.get("severity") == "high"]
+        high = high_inherited + high_recheck
+        if high:
+            action = "hold"
+            gate_reasons.append(f"终审 Critic 高危 reject，clean 降级为 hold：{high[0].get('issue')}")
+
+    if d.get("action") != action:
+        veto_type = safety_check.get("veto_type")
+        updated = {
+            **d,
+            "action": action,
+            "window": d.get("window") if action == "clean" else None,
+            "reason": "；".join([d.get("reason") or ""] + gate_reasons).strip("；") or d.get("reason") or "",
+        }
+        if veto_applied and safety_check.get("recommendation") == "veto":
+            if veto_type == "weather":
+                updated["weather_block"] = True
+            elif veto_type == "interval":
+                updated["interval_block"] = True
+        metrics["decision"] = updated
+
+    extended_trace = [
+        *(decision_trace or []),
+        {
+            "factor": "终审安全/高危复查",
+            "source": "唯一决策合并器 finalize_decision",
+            "value": ("阻断：" + gate_reasons[0]) if gate_reasons else "通过",
+        },
+    ]
+    ae = metrics.get("agent_execution")
+    if ae is not None:
+        ae["final_action"] = action
+        ae["final_gate"] = gate_reasons or ["终审通过：安全否决未触发，Critic 高危复查通过"]
+        ae["decision_trace"] = extended_trace
+    return {
+        "final_action": action,
+        "veto_applied": veto_applied,
+        "gate_reasons": gate_reasons,
+        "decision_trace": extended_trace,
+        "llm_enhanced": llm_enhanced,
     }
 
 

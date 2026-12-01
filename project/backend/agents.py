@@ -342,8 +342,11 @@ def apply_partial(m: dict, config: dict) -> dict:
     }
     # P0-6 修复：按最终经济结果生成 action/window/economics_ok/reason，
     # 保证决策字段一致（不再出现 action=clean 但 window=None/economics_ok=False）
+    # P0-D 修复：分区清洗不得绕过最小清洗间隔约束（Safety interval 否决依据），
+    # weather_block 与 interval_block 任一存在时分区清洗同样不可执行
     weather_block = bool(m["decision"].get("weather_block"))
-    if net > 0 and not weather_block:
+    interval_block = bool(m["decision"].get("interval_block"))
+    if net > 0 and not weather_block and not interval_block:
         action = "clean"
         window = m["weather"].get("best_date")
         reason = (
@@ -355,6 +358,11 @@ def apply_partial(m: dict, config: dict) -> dict:
         window = m["decision"].get("window")
         if weather_block:
             reason = "天气窗口不满足，分区清洗同样不可执行，建议等待安全窗口"
+        elif interval_block:
+            reason = (
+                f"距上次清洗不足最小间隔（{m['decision'].get('min_clean_interval_days')} 天），"
+                "分区清洗同样受最小清洗间隔约束，建议间隔满足后再评估"
+            )
         else:
             reason = f"分区清洗净收益仍为 {net} 元（非正），不建议执行清洗"
     updated["decision"] = {
