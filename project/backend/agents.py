@@ -47,6 +47,7 @@ def speak(
     patch: dict | None = None,
     confidence: float | None = None,
     evidence: list | None = None,
+    evidence_refs: list | None = None,
 ) -> dict:
     meta = AGENT_META[agent]
     event = {
@@ -63,6 +64,8 @@ def speak(
         event["confidence"] = confidence
     if evidence:
         event["evidence"] = evidence
+    # M2：第二轮意见可携带 evidence_refs 追溯 P2A 证据链（默认空）
+    event["evidence_refs"] = evidence_refs or []
     kb_refs = retrieve(KB_QUERY.get(agent, ""), applies_to=agent, top_k=2)
     if kb_refs:
         event["kb_refs"] = kb_refs
@@ -341,6 +344,17 @@ def apply_partial(m: dict, config: dict) -> dict:
         "downtime_loss": downtime,
         "net_gain": net,
         "payback_days": round(cost / daily_revenue, 1) if daily_revenue > 0 else None,
+        # M3：分区修订为模型估算口径，显式记录假设参数来源与含义（不改变业务公式）
+        "estimate_type": "model_estimate",
+        "recover_ratio": recover_ratio,
+        "assumption_basis": {
+            "recover_ratio": {
+                "value": recover_ratio,
+                "meaning": "分区可恢复电量/收益比例 = 分区清洗比例 + 0.10（经验假设，非实测）",
+                "source": "config.negotiation.partial_min_ratio / partial_max_ratio 启发式推导",
+                "verified": False,
+            }
+        },
     }
     # P0-6 修复：按最终经济结果生成 action/window/economics_ok/reason，
     # 保证决策字段一致（不再出现 action=clean 但 window=None/economics_ok=False）

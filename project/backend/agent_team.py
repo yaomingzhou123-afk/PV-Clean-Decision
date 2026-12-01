@@ -128,6 +128,112 @@ def _simulated_present(sources: list) -> bool:
     return any(s.get("is_simulated") for s in sources)
 
 
+# ---------------------------------------------------------------------------
+# M1：evidence 逐值核验（数值 ↔ metrics + provenance 关联）
+# ---------------------------------------------------------------------------
+
+_EVIDENCE_METRIC_GETTERS = {
+    "rain_next48": lambda m: (m.get("weather") or {}).get("rain_next48"),
+    "wind_max": lambda m: (m.get("weather") or {}).get("wind_max"),
+    "avg_irradiance": lambda m: (m.get("weather") or {}).get("avg_irradiance"),
+    "best_irradiance": lambda m: (m.get("weather") or {}).get("best_irradiance"),
+    "soiling_loss_pct": lambda m: (m.get("soiling") or {}).get("loss_pct"),
+    "soiling_loss": lambda m: (m.get("soiling") or {}).get("loss_pct"),
+    "pm10": lambda m: (m.get("soiling") or {}).get("pm10"),
+    "pm2_5": lambda m: (m.get("soiling") or {}).get("pm2_5"),
+    "days_since_clean": lambda m: (m.get("soiling") or {}).get("days"),
+    "theory_mwh_day": lambda m: (m.get("economics") or {}).get("theory_mwh_day"),
+    "recoverable_mwh_day": lambda m: (m.get("economics") or {}).get("recoverable_mwh_day"),
+    "net_gain": lambda m: (m.get("economics") or {}).get("net_gain"),
+    "payback_days": lambda m: (m.get("economics") or {}).get("payback_days"),
+    "horizon_revenue": lambda m: (m.get("economics") or {}).get("horizon_revenue"),
+    "cleaning_cost": lambda m: (m.get("economics") or {}).get("cleaning_cost"),
+    "downtime_loss": lambda m: (m.get("economics") or {}).get("downtime_loss"),
+    "theoretical_source": lambda m: (m.get("economics") or {}).get("theoretical_source"),
+    "final_action": lambda m: (m.get("decision") or {}).get("action"),
+}
+
+_EVIDENCE_PROVENANCE_REF = {
+    "rain_next48": ("source", "weather_forecast"),
+    "wind_max": ("source", "weather_forecast"),
+    "avg_irradiance": ("source", "weather_forecast"),
+    "best_irradiance": ("source", "weather_forecast"),
+    "pm10": ("source", "air_quality_forecast"),
+    "pm2_5": ("source", "air_quality_forecast"),
+    "soiling_loss_pct": ("derived", "soiling.loss_ratio"),
+    "soiling_loss": ("derived", "soiling.loss_ratio"),
+    "days_since_clean": ("param", "PARAM-days_since_clean"),
+    "theory_mwh_day": ("derived", "economics.theory_mwh_day"),
+    "recoverable_mwh_day": ("derived", "economics.recoverable_mwh_day"),
+    "net_gain": ("derived", "economics.net_gain"),
+    "payback_days": ("derived", "economics.net_gain"),
+    "horizon_revenue": ("derived", "economics.horizon_revenue"),
+    "downtime_loss": ("derived", "economics.downtime_loss"),
+    "cleaning_cost": ("param", "PARAM-cleaning_cost"),
+    "theoretical_source": ("derived", "economics.theory_mwh_day"),
+}
+
+
+def _num_close(a, b):
+    if a is None or b is None:
+        return None
+    if isinstance(a, (int, float)) and isinstance(b, (int, float)) and not isinstance(a, bool) and not isinstance(b, bool):
+        try:
+            return abs(float(a) - float(b)) <= max(0.5, abs(float(b)) * 0.01)
+        except (TypeError, ValueError):
+            return False
+    return str(a) == str(b)
+
+
+def _evidence_prov_ref(metric: str | None, provenance: dict) -> str | None:
+    """把 evidence 指标映射到 provenance 中的 source_id / 派生字段 / 参数，作为可核验引用。"""
+    spec = _EVIDENCE_PROVENANCE_REF.get(metric)
+    if not spec:
+        return None
+    kind, key = spec
+    prov = provenance or {}
+    if kind == "source":
+        return next((s.get("source_id") for s in (prov.get("sources") or []) if s.get("data_type") == key and s.get("source_id")), None)
+    if kind == "derived":
+        fields = {d.get("field") for d in (prov.get("derived") or [])}
+        return f"provenance.derived:{key}" if key in fields else None
+    if kind == "param":
+        return key if key in (prov.get("params") or {}) else None
+    return None
+
+
+def verify_evidence_values(results: list, metrics: dict) -> dict:
+    """M1：逐值核验每条 evidence 的数值是否等于 canonical metrics，并关联 provenance 引用。
+
+    不仅校验来源存在，还校验"报告值 == metrics 计算值"，未映射指标记入 unmapped（不误判为错误）。
+    """
+    prov = metrics.get("provenance") or {}
+    mismatches: list = []
+    unmapped: list = []
+    checked = 0
+    for r in results or []:
+        ok = True
+        for ev in r.get("evidence") or []:
+            metric = ev.get("metric")
+            ev["provenance_ref"] = _evidence_prov_ref(metric, prov)
+            getter = _EVIDENCE_METRIC_GETTERS.get(metric)
+            if getter is None:
+                ev["value_verified"] = None
+                unmapped.append({"agent": r.get("agent_name"), "metric": metric})
+                continue
+            canonical = getter(metrics)
+            match = _num_close(ev.get("value"), canonical)
+            ev["canonical_value"] = canonical
+            ev["value_verified"] = match
+            checked += 1
+            if match is False:
+                ok = False
+                mismatches.append({"agent": r.get("agent_name"), "metric": metric,
+                                   "reported": ev.get("value"), "canonical": canonical})
+        r["evidence_value_ok"] = ok
+    return {"valid": not mismatches, "mismatches": mismatches, "unmapped": unmapped, "checked": checked}
+
+
 def _agent_evidence_refs(metrics: dict, agent_name: str | None) -> list:
     """把 Agent 结论关联到实际使用的证据：来源 source_id / 参数 param_id / 派生字段。
 
@@ -421,6 +527,8 @@ def _rule_critic_checks(metrics: dict, agent_results: list) -> list:
                 "issue": f"计算复核不一致：净收益应为 {recomputed} 元，报告值为 {net} 元",
                 "severity": "high",
                 "kind": "calculation_error",
+                "category": "rule_verified",
+                "evidence_refs": [r for r in [_evidence_prov_ref("net_gain", metrics.get("provenance"))] if r],
             })
     safety = next((r for r in agent_results if r["agent_name"] == "safety"), None)
     # P0-3 修复：只在天气否决时检查 Weather 结论矛盾；
@@ -433,6 +541,8 @@ def _rule_critic_checks(metrics: dict, agent_results: list) -> list:
                 "issue": "结论矛盾：安全已否决，但 Weather Agent 仍判定窗口适合",
                 "severity": "high",
                 "kind": "contradiction",
+                "category": "rule_verified",
+                "evidence_refs": [r for r in [_evidence_prov_ref("wind_max", metrics.get("provenance"))] if r],
             })
     sources = _sources_of(metrics)
     simulated = [s["source"] for s in sources if s.get("is_simulated")]
@@ -445,11 +555,14 @@ def _rule_critic_checks(metrics: dict, agent_results: list) -> list:
             and "不是实时" not in r.get("conclusion", "")
         ]
         if mentions_live:
+            sim_ids = [s.get("source_id") for s in ((metrics.get("provenance") or {}).get("sources") or []) if s.get("is_simulated") and s.get("source_id")]
             issues.append({
                 "agent": "/".join(mentions_live),
                 "issue": f"模拟数据误标：数据源 {', '.join(simulated)} 为 simulation，但结论声称基于实时数据",
                 "severity": "high",
                 "kind": "simulation_mislabeled",
+                "category": "rule_verified",
+                "evidence_refs": sim_ids,
             })
     unit_map = {"rain_next48": "mm", "wind_max": "m/s", "soiling_loss_pct": "%", "net_gain": "元", "pm10": "μg/m³"}
     for r in agent_results:
@@ -461,7 +574,22 @@ def _rule_critic_checks(metrics: dict, agent_results: list) -> list:
                     "issue": f"单位异常：{ev.get('metric')} 应为 {expected}，报告为 {ev.get('unit')}",
                     "severity": "medium",
                     "kind": "unit_error",
+                    "category": "rule_verified",
+                    "evidence_refs": [ev.get("provenance_ref")] if ev.get("provenance_ref") else [],
                 })
+    # M1：Agent evidence 报告值与 canonical metrics 不一致 → 规则事实类高危（可核对、非推测）
+    for r in agent_results:
+        if r.get("evidence_value_ok") is False:
+            wrong = [ev for ev in (r.get("evidence") or []) if ev.get("value_verified") is False]
+            detail = "、".join(f"{ev.get('metric')}={ev.get('value')}≠{ev.get('canonical_value')}" for ev in wrong[:3])
+            issues.append({
+                "agent": r["agent_name"],
+                "issue": f"证据数值与 metrics 不一致：{detail}",
+                "severity": "high",
+                "kind": "evidence_value_mismatch",
+                "category": "rule_verified",
+                "evidence_refs": [ev.get("provenance_ref") for ev in wrong if ev.get("provenance_ref")],
+            })
     return issues
 
 
@@ -491,7 +619,8 @@ def _parse_llm_issues(text: str) -> list | None:
             return None
         if severity not in ("high", "medium", "low"):
             severity = "medium"
-        issues.append({"agent": agent, "issue": issue, "severity": severity, "kind": "llm_review"})
+        issues.append({"agent": agent, "issue": issue, "severity": severity, "kind": "llm_review",
+                       "category": "model_speculation", "verified": False, "evidence_refs": []})
     return issues
 
 
@@ -524,7 +653,9 @@ def run_critic_agent(metrics: dict, config: dict, prior_results: list, llm_issue
     sources = _sources_of(metrics)
     rule_issues = _rule_critic_checks(metrics, prior_results)
     issues = rule_issues + (llm_issues or [])
-    high = [i for i in issues if i.get("severity") == "high"]
+    # H2：仅"规则可核验"类高危（calculation_error/contradiction/mislabel/单位/证据不一致）可触发 reject；
+    # LLM 模型推测（model_speculation）不得直接触发高风险否决，避免无依据幻觉造成误阻断。
+    high = [i for i in issues if i.get("severity") == "high" and i.get("category") != "model_speculation"]
     if issues:
         conclusion = (
             f"审查发现 {len(issues)} 项问题（高危 {len(high)} 项）："
@@ -643,6 +774,9 @@ async def run_team(metrics: dict, config: dict) -> dict:
         results.append(validated)
         order.append(agent_id)
 
+    # M1：先对五个分析 Agent 的 evidence 做逐值核验，供 Critic 检测证据数值不一致
+    verify_evidence_values(results, metrics)
+
     llm_issues = None
     llm_enhanced = False
     if llm.enabled():
@@ -684,6 +818,7 @@ async def run_team(metrics: dict, config: dict) -> dict:
     for res in results:
         res["evidence_refs"] = _agent_evidence_refs(metrics, res.get("agent_name"))
     evidence_validation = provenance_mod.validate_agent_evidence(results, metrics.get("provenance") or {})
+    evidence_value_report = verify_evidence_values(results, metrics)
 
     metrics["agent_execution"] = {
         "agents": results,
@@ -695,6 +830,7 @@ async def run_team(metrics: dict, config: dict) -> dict:
         "final_action": final_action,
         "safety_veto_applied": veto_applied,
         "evidence_validation": evidence_validation,
+        "evidence_value_validation": evidence_value_report,
     }
     return {
         "agent_results": results,
@@ -761,7 +897,7 @@ def finalize_decision(
 
     # (1) 第一轮 Critic 状态：无论 action 为何都必须识别（action=hold 不代表审查通过）
     first_round_issues = ae.get("critic_issues") or []
-    first_high = [i for i in first_round_issues if i.get("severity") == "high"]
+    first_high = [i for i in first_round_issues if i.get("severity") == "high" and i.get("category") != "model_speculation"]
 
     # (2) 独立安全复查（不信任派生布尔标志）+ 继承第一轮 Safety 否决
     inherited_veto = next(

@@ -887,7 +887,9 @@ function renderVerdict(m) {
   $("verdict").innerHTML =
     '<div class="k">决策结论' + scope + '</div>' +
     '<div class="v">' + esc(actionLabel(d.action)) + '</div>' +
-    '<div class="why">' + esc(d.reason) + (d.window ? '；执行窗口 <b>' + esc(d.window) + '</b>' : "") + '</div>';
+    '<div class="why">' + esc(d.reason) + (d.window ? '；执行窗口 <b>' + esc(d.window) + '</b>' : "") +
+    (e.scope === "partial" && e.assumption_basis ? '<br/><small>分区估算假设：可恢复比例 ' + esc(e.recover_ratio) + '（经验假设，非实测），估算结果不代表真实收益</small>' : "") +
+    '</div>';
 
   const max = Math.max(num(e.horizon_revenue), num(e.cleaning_cost) + num(e.downtime_loss), 1);
   const row = (label, val, cls, width) =>
@@ -919,7 +921,10 @@ function renderVerdict(m) {
   const w = m.weather || {}, s2 = m.soiling || {};
   const envRow = (k, v) => '<div class="row"><span class="k">' + esc(k) + '</span><span class="v">' + esc(v) + '</span></div>';
   const fmtOrDash = (v, unit) => v == null ? "--" : fmt1(v) + " " + unit;
+  const dqSources = (m.data_quality && m.data_quality.data_sources) || [];
+  const anySim = dqSources.some(r => r.is_simulated);
   $("envSummary").innerHTML =
+    envRow("数据性质", anySim ? "模拟 / 预报（非实况实测）" : "预报（非实况实测）") +
     envRow("平均辐照", fmtOrDash(w.avg_irradiance, "kWh/m²")) +
     envRow("未来 48h 降雨", fmtOrDash(w.rain_next48, "mm")) +
     envRow("最大风速", fmtOrDash(w.wind_max, "m/s")) +
@@ -1014,11 +1019,14 @@ function renderCriticIssues(issues) {
   const sevLabel = { high: "高危", medium: "中", low: "低" };
   el.innerHTML =
     '<div class="head"><div class="avatar" style="background:var(--red)">审</div>' +
-    '<div><div class="who">Critic 审查发现</div></div></div>' +
-    issues.map(i =>
-      '<div class="issue"><b>[' + esc(sevLabel[i.severity] || i.severity || "--") + ']</b> ' +
-      esc(i.agent ? i.agent + "：" : "") + esc(i.issue || "") + '</div>'
-    ).join("");
+    '<div><div class="who">Critic 审查发现（规则核验 vs 模型质疑）</div></div></div>' +
+    issues.map(i => {
+      const isSpec = (i.category === "model_speculation") || (i.kind === "llm_review");
+      const tag = isSpec ? "模型推测 · 待核实" : "规则核验 · 已关联证据";
+      return '<div class="issue"><b>[' + esc(sevLabel[i.severity] || i.severity || "--") + ']</b> ' +
+        '<span style="color:var(--text-3)">[' + esc(tag) + ']</span> ' +
+        esc(i.agent ? i.agent + "：" : "") + esc(i.issue || "") + '</div>';
+    }).join("");
   const tl = $("timeline");
   tl.appendChild(el);
   tl.scrollTop = tl.scrollHeight;

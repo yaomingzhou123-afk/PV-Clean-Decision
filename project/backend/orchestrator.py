@@ -159,6 +159,45 @@ def sanitize_ai_explanation(text: str | None, metrics: dict) -> dict:
     return {"text": str(text).strip(), "verified": True, "discarded": False, "reason": "ok"}
 
 
+_SPEAK_REF_SPEC = {
+    "weather": {"data_types": ["weather_forecast"]},
+    "soiling": {"data_types": ["air_quality_forecast"], "derived": ["soiling.loss_ratio"]},
+    "economics": {"derived": ["economics.net_gain", "economics.theory_mwh_day"], "params": ["PARAM-price_per_kwh", "PARAM-cleaning_cost"]},
+    "ops": {"data_types": ["weather_forecast"]},
+    "arbiter": {"derived": ["soiling.loss_ratio", "economics.net_gain"]},
+}
+
+
+def _speak_evidence_refs(metrics: dict, agent: str | None) -> list:
+    """M2：为第二轮 agent_speak 意见生成可追溯的 provenance 引用（真实存在的对象）。"""
+    spec = _SPEAK_REF_SPEC.get(agent)
+    if not spec:
+        return []
+    prov = metrics.get("provenance") or {}
+    refs: list = []
+    for dt in spec.get("data_types", []):
+        sid = next((s.get("source_id") for s in (prov.get("sources") or []) if s.get("data_type") == dt and s.get("source_id")), None)
+        if sid:
+            refs.append(sid)
+    fields = {d.get("field") for d in (prov.get("derived") or [])}
+    for f in spec.get("derived", []):
+        if f in fields:
+            refs.append(f"provenance.derived:{f}")
+    params = prov.get("params") or {}
+    for p in spec.get("params", []):
+        if p in params:
+            refs.append(p)
+    return refs
+
+
+def _enrich_speak(evt: dict, metrics: dict) -> dict:
+    if isinstance(evt, dict) and evt.get("type") == "agent_speak":
+        refs = _speak_evidence_refs(metrics, evt.get("agent"))
+        if refs:
+            evt["evidence_refs"] = refs
+    return evt
+
+
 async def stream_decision(overrides: dict | None = None):
     config = load_config(overrides)
     trace_id = provenance_mod.new_trace_id()
@@ -358,7 +397,7 @@ async def stream_decision(overrides: dict | None = None):
             yield _agent_input_event(agent_id, metrics)
             event = fn(metrics, config)
             opinions.append(event)
-            yield event
+            yield _enrich_speak(event, metrics)
             await asyncio.sleep(0.45)
 
         passed, critic_evt = agents.critic_judge(metrics, opinions)
@@ -382,7 +421,7 @@ async def stream_decision(overrides: dict | None = None):
                 metrics = agents.defer_plan(metrics, config)
             elif "economics" in blockers or "soiling" in blockers:
                 arb_evt = agents.arbitrate(metrics, config)
-                yield arb_evt
+                yield _enrich_speak(arb_evt, metrics)
                 await asyncio.sleep(0.4)
                 metrics = agents.apply_partial(metrics, config)
             # 终审关卡：第二轮修订（defer/分区清洗）必须重新执行最终安全校验
@@ -418,7 +457,7 @@ async def stream_decision(overrides: dict | None = None):
                 yield _agent_input_event("ops", metrics)
                 op = agents.ops_opinion(metrics, config)
                 opinions2.append(op)
-                yield op
+                yield _enrich_speak(op, metrics)
                 await asyncio.sleep(0.4)
                 passed, critic_evt = agents.critic_defer_review(metrics, config)
                 yield critic_evt
@@ -432,7 +471,7 @@ async def stream_decision(overrides: dict | None = None):
                     yield _agent_input_event(agent_id, metrics)
                     event = fn(metrics, config)
                     opinions2.append(event)
-                    yield event
+                    yield _enrich_speak(event, metrics)
                     await asyncio.sleep(0.4)
                 passed, critic_evt = agents.critic_judge(metrics, opinions2)
                 yield critic_evt
