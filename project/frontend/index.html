@@ -1432,8 +1432,23 @@ function handleEvent(evt) {
         const s = document.createElement("div");
         s.className = "empty";
         s.style.marginTop = "9px";
-        s.textContent = evt.summary;
+        s.textContent = "决策摘要（确定性模板 · 事实依据）：" + evt.summary;
         $("timeline").appendChild(s);
+      }
+      if (evt.ai_explanation) {
+        const ai = document.createElement("div");
+        ai.className = "empty";
+        ai.style.marginTop = "6px";
+        ai.style.color = "var(--text-3)";
+        ai.textContent = "AI 解释（AI 生成，仅供参考，非事实依据，数值以决策摘要为准）：" + evt.ai_explanation;
+        $("timeline").appendChild(ai);
+      } else if (evt.summary_meta && evt.summary_meta.ai_discarded) {
+        const ai = document.createElement("div");
+        ai.className = "empty";
+        ai.style.marginTop = "6px";
+        ai.style.color = "var(--text-3)";
+        ai.textContent = "AI 解释已省略：包含无法核对的数值（可能为模型幻觉），数值以决策摘要为准。";
+        $("timeline").appendChild(ai);
       }
       if (evt.forced) {
         const w = document.createElement("div");

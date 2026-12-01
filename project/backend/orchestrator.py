@@ -2,6 +2,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 import time
 from pathlib import Path
 
@@ -54,6 +55,108 @@ def envelope(kind: str, **payload) -> dict:
 def _agent_input_event(agent: str, metrics: dict) -> dict:
     keys = AGENT_INPUT_KEYS.get(agent, [])
     return envelope("agent_input", agent=agent, input={k: metrics.get(k) for k in keys})
+
+
+# ---------------------------------------------------------------------------
+# P2B-H1：LLM 摘要事实约束——确定性事实摘要 + LLM 解释数值核对
+# ---------------------------------------------------------------------------
+
+_SUMMARY_UNIT_RE = re.compile(r"(-?\d[\d,]*(?:\.\d+)?)\s*(%|MWh|kWh/m²|kWh/kWp|kWh|mm|m/s|元|μg/m³)?")
+_SUMMARY_STRONG_UNITS = {"%", "MWh", "kWh/m²", "kWh/kWp", "kWh", "mm", "m/s", "元", "μg/m³"}
+
+
+def _canonical_numbers(metrics: dict) -> dict:
+    e = metrics.get("economics") or {}
+    s = metrics.get("soiling") or {}
+    w = metrics.get("weather") or {}
+    site = metrics.get("site") or {}
+    fields = {
+        "theory_mwh_day": e.get("theory_mwh_day"),
+        "recoverable_mwh_day": e.get("recoverable_mwh_day"),
+        "horizon_revenue": e.get("horizon_revenue"),
+        "cleaning_cost": e.get("cleaning_cost"),
+        "downtime_loss": e.get("downtime_loss"),
+        "net_gain": e.get("net_gain"),
+        "payback_days": e.get("payback_days"),
+        "scope_ratio": e.get("scope_ratio"),
+        "loss_pct": s.get("loss_pct"),
+        "pm10": s.get("pm10"),
+        "pm2_5": s.get("pm2_5"),
+        "rain_next48": w.get("rain_next48"),
+        "wind_max": w.get("wind_max"),
+        "avg_irradiance": w.get("avg_irradiance"),
+        "horizon_days": e.get("horizon_days"),
+        "capacity_mw": site.get("capacity_mw"),
+    }
+    return {k: float(v) for k, v in fields.items() if isinstance(v, (int, float)) and not isinstance(v, bool)}
+
+
+def _summary_num_matches(value: float, allowed: list) -> bool:
+    for a in allowed:
+        if abs(value - a) <= max(0.5, abs(a) * 0.02):
+            return True
+        if round(value) == round(a):
+            return True
+    return False
+
+
+def build_fact_summary(metrics: dict) -> str:
+    """确定性模板摘要：关键数值全部取自 canonical metrics / final decision，是唯一可信摘要来源。"""
+    d = metrics.get("decision") or {}
+    e = metrics.get("economics") or {}
+    s = metrics.get("soiling") or {}
+    w = metrics.get("weather") or {}
+
+    def g(v, unit=""):
+        return "--" if v is None else (f"{v:g}{unit}" if isinstance(v, (int, float)) else f"{v}{unit}")
+
+    src = "PVGIS 历史均值" if e.get("theoretical_source") == "pvgis" else "预报降级公式（估算）"
+    parts = [f"决策 {d.get('action', '--')}"]
+    if d.get("reason"):
+        parts.append(str(d["reason"]))
+    if e.get("theory_mwh_day") is not None:
+        parts.append(f"理论日发电量 {g(e['theory_mwh_day'], ' MWh')}（{src}）")
+    if s.get("loss_pct") is not None:
+        parts.append(f"估算污损损失 {g(s['loss_pct'], '%')}（模型估算，非实测）")
+    if e.get("net_gain") is not None:
+        parts.append(f"评估期净收益 {g(e['net_gain'], ' 元')}")
+    if w.get("rain_next48") is not None and w.get("wind_max") is not None:
+        parts.append(f"未来48h降水 {g(w['rain_next48'], ' mm')}、最大风速 {g(w['wind_max'], ' m/s')}")
+    if d.get("window"):
+        parts.append(f"执行窗口 {d['window']}")
+    return "；".join(parts) + "。"
+
+
+def sanitize_ai_explanation(text: str | None, metrics: dict) -> dict:
+    """核对 LLM 解释文本中的关键数值：无法与 canonical metrics 对上的一律判为未核实。
+
+    返回 {text, verified, discarded, reason}；discarded=True 时 text=None（不得作为事实展示）。
+    """
+    if not text or not str(text).strip():
+        return {"text": None, "verified": False, "discarded": False, "reason": "empty"}
+    allowed = list(_canonical_numbers(metrics).values())
+    unchecked = []
+    for m in _SUMMARY_UNIT_RE.finditer(str(text)):
+        raw, unit = m.group(1), m.group(2)
+        try:
+            val = float(raw.replace(",", ""))
+        except ValueError:
+            continue
+        strong = unit in _SUMMARY_STRONG_UNITS
+        is_year = (1900 <= val <= 2100) and not strong
+        checked = strong or (abs(val) >= 50 and not is_year)
+        if not checked:
+            continue
+        if not _summary_num_matches(val, allowed):
+            unchecked.append(val)
+    if unchecked:
+        return {
+            "text": None,
+            "verified": False,
+            "discarded": True,
+            "reason": "包含无法核对/与 metrics 不一致的数值：" + ", ".join(str(x) for x in sorted(set(unchecked))[:5]),
+        }
+    return {"text": str(text).strip(), "verified": True, "discarded": False, "reason": "ok"}
 
 
 async def stream_decision(overrides: dict | None = None):
@@ -371,16 +474,33 @@ async def stream_decision(overrides: dict | None = None):
         (metrics.get("data_quality") or {}).get("overall_quality"),
         forced,
     )
-    summary = await llm.chat(
-        "你是光伏电站运维决策助手，用不超过100字总结本次清洗决策的关键依据，语气专业克制。",
-        f"决策：{metrics['decision']}\n收益：{metrics['economics']}\n气象：{metrics['weather']}",
-    )
+    fact_summary = build_fact_summary(metrics)
+    ai_text = None
+    try:
+        ai_text = await llm.chat(
+            "你是光伏电站运维决策助手。仅用不超过 80 字补充解释性判断，语气专业克制；"
+            "禁止复述或编造任何具体数值（发电量、收益、天气、成本等），所有数值以结构化决策摘要为准。",
+            f"决策动作：{metrics['decision'].get('action')}\n决策依据：{metrics['decision'].get('reason')}",
+            temperature=0.3,
+        )
+    except Exception:
+        ai_text = None
+    checked = sanitize_ai_explanation(ai_text, metrics)
+    ai_explanation = checked["text"]
+    summary_meta = {
+        "ai_generated": ai_explanation is not None,
+        "ai_numbers_verified": checked["verified"],
+        "ai_discarded": checked["discarded"],
+    }
+    if checked["discarded"]:
+        summary_meta["ai_discarded_reason"] = checked["reason"]
     yield envelope(
         "final",
         trace_id=trace_id,
         metrics=metrics,
         forced=forced,
         mode=llm.mode(),
-        summary=summary
-        or f"{metrics['decision']['reason']}；收益为估算模型，执行前请结合现场检测复核。",
+        summary=fact_summary,
+        ai_explanation=ai_explanation,
+        summary_meta=summary_meta,
     )
