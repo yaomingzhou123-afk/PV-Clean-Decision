@@ -26,8 +26,14 @@ def fake_fetch_ok(url, params, source, data_kind, timeout=None, retries=None):
     async def _inner():
         if "/weather/3d" in url:
             return {"code": "200", "daily": DAYS}, None
-        if "/air/now" in url:
-            return {"code": "200", "air": {"pubTime": "2026-12-01T10:00+08:00", "pm10": "135", "pm2p5": "24"}}, None
+        if "/airquality/v1/current/" in url:
+            return {
+                "metadata": {"pubTime": "2026-12-01T10:00+08:00"},
+                "pollutants": [
+                    {"code": "pm10", "concentration": {"value": 135.0, "unit": "μg/m³"}},
+                    {"code": "pm2p5", "concentration": {"value": 24.0, "unit": "μg/m³"}},
+                ],
+            }, None
         return None, "unexpected url"
     return _inner()
 

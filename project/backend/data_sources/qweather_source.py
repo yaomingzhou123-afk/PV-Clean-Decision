@@ -11,7 +11,7 @@ import os
 from datetime import date
 
 from data_sources.base import fetch_json, valid_coords
-from data_sources.models import error_record, make_record
+from data_sources.models import error_record, make_record, now_iso
 
 SOURCE_WEATHER = "qweather-forecast"
 SOURCE_AIR = "qweather-air"
@@ -125,23 +125,41 @@ async def get_forecast(lat: float, lng: float) -> dict:
 
 
 async def get_air(lat: float, lng: float) -> dict:
-    """近实时空气质量（air/now）→ {record, air}。作为近实时输入（非预报、非地面站实测）。"""
+    """近实时空气质量（和风 v1 airquality/current）→ {record, air}。
+
+    新版和风的空气质量接口为 /airquality/v1/current/{lat}/{lng}（v7/air/now 在新主机上返回 403）。
+    作为近实时输入（非预报、非地面站实测）。
+    """
     if not valid_coords(lat, lng):
         return {"record": error_record(SOURCE_AIR, DATA_TYPE_AIR, DATA_KIND, lat, lng, "经纬度非法"), "air": None}
     key = _key()
     if not key:
         return {"record": error_record(SOURCE_AIR, DATA_TYPE_AIR, DATA_KIND, lat, lng, "未配置 QWEATHER_API_KEY"), "air": None}
-    params = {"location": f"{lng},{lat}", "key": key, "lang": "zh"}
-    data, err = await fetch_json(f"{_base()}/v7/air/now", params, source=SOURCE_AIR, data_kind=DATA_KIND)
+    params = {"key": key, "lang": "zh"}
+    data, err = await fetch_json(f"{_base()}/airquality/v1/current/{lat}/{lng}", params, source=SOURCE_AIR, data_kind=DATA_KIND)
     if err:
         return {"record": error_record(SOURCE_AIR, DATA_TYPE_AIR, DATA_KIND, lat, lng, _safe_err(err, key)), "air": None}
-    if str((data or {}).get("code")) != "200":
-        return {"record": error_record(SOURCE_AIR, DATA_TYPE_AIR, DATA_KIND, lat, lng, f"QWeather code={((data or {}).get('code'))}"), "air": None}
-    air_obj = (data or {}).get("air") or {}
-    pm10 = _f(air_obj.get("pm10"))
+    code = (data or {}).get("code")
+    if code is not None and str(code) != "200":
+        return {"record": error_record(SOURCE_AIR, DATA_TYPE_AIR, DATA_KIND, lat, lng, f"QWeather code={code}"), "air": None}
+
+    pollutants = (data or {}).get("pollutants") or []
+    values = {}
+    for item in pollutants:
+        if not isinstance(item, dict):
+            continue
+        c = str(item.get("code") or "").lower()
+        conc = item.get("concentration")
+        val = _f(conc.get("value")) if isinstance(conc, dict) else None
+        if val is None:
+            val = _f(item.get("value"))
+        if c and val is not None:
+            values[c] = val
+    pm10 = values.get("pm10")
     if pm10 is None:
         return {"record": error_record(SOURCE_AIR, DATA_TYPE_AIR, DATA_KIND, lat, lng, "接口返回但 PM10 无有效值"), "air": None}
-    air = {"pm10": pm10, "pm2_5": _f(air_obj.get("pm2p5")), "dust": None, "basis": "air_now"}
+    air = {"pm10": pm10, "pm2_5": values.get("pm2p5") or values.get("pm25"), "dust": values.get("dust"), "basis": "air_now_v1"}
+    meta = (data or {}).get("metadata") or {}
     record = make_record(
         source=SOURCE_AIR,
         data_type=DATA_TYPE_AIR,
@@ -150,6 +168,6 @@ async def get_air(lat: float, lng: float) -> dict:
         longitude=lng,
         value=air,
         unit=AIR_UNITS,
-        valid_time=str(air_obj.get("pubTime") or ""),
+        valid_time=str(meta.get("pubTime") or meta.get("updateTime") or now_iso()),
     )
     return {"record": record, "air": air}
