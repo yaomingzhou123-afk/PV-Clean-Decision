@@ -69,6 +69,12 @@ def _f(value):
         return None
 
 
+def _safe_err(err, key):
+    if not err:
+        return err
+    return str(err).replace(key, "***") if key else str(err)
+
+
 async def get_forecast(lat: float, lng: float) -> dict:
     """3 天日预报 → {record, days}。辐照为估算值（和风免费版不提供日辐照）。"""
     if not valid_coords(lat, lng):
@@ -79,7 +85,7 @@ async def get_forecast(lat: float, lng: float) -> dict:
     params = {"location": f"{lng},{lat}", "key": key, "lang": "zh"}
     data, err = await fetch_json(f"{_base()}/v7/weather/3d", params, source=SOURCE_WEATHER, data_kind=DATA_KIND)
     if err:
-        return {"record": error_record(SOURCE_WEATHER, DATA_TYPE_WEATHER, DATA_KIND, lat, lng, err), "days": None}
+        return {"record": error_record(SOURCE_WEATHER, DATA_TYPE_WEATHER, DATA_KIND, lat, lng, _safe_err(err, key)), "days": None}
     if str((data or {}).get("code")) != "200":
         return {"record": error_record(SOURCE_WEATHER, DATA_TYPE_WEATHER, DATA_KIND, lat, lng, f"QWeather code={((data or {}).get('code'))}"), "days": None}
     daily = (data or {}).get("daily") or []
@@ -128,7 +134,7 @@ async def get_air(lat: float, lng: float) -> dict:
     params = {"location": f"{lng},{lat}", "key": key, "lang": "zh"}
     data, err = await fetch_json(f"{_base()}/v7/air/now", params, source=SOURCE_AIR, data_kind=DATA_KIND)
     if err:
-        return {"record": error_record(SOURCE_AIR, DATA_TYPE_AIR, DATA_KIND, lat, lng, err), "air": None}
+        return {"record": error_record(SOURCE_AIR, DATA_TYPE_AIR, DATA_KIND, lat, lng, _safe_err(err, key)), "air": None}
     if str((data or {}).get("code")) != "200":
         return {"record": error_record(SOURCE_AIR, DATA_TYPE_AIR, DATA_KIND, lat, lng, f"QWeather code={((data or {}).get('code'))}"), "air": None}
     air_obj = (data or {}).get("air") or {}

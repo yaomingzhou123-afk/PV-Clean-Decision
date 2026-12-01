@@ -108,3 +108,20 @@ def test_api_error_falls_back(monkeypatch):
     ctx = asyncio.run(fetch_context(44.0, 87.0))
     assert ctx["forecast"]["quality"] == "fallback"
     assert any(r.get("is_simulated") for r in ctx["data_source_records"])
+
+
+def test_error_message_does_not_leak_key(monkeypatch):
+    from data_sources import base
+
+    msg = base.sanitize_error("HTTPStatusError: ...?location=87,44&key=SECRET123&lang=zh")
+    assert "SECRET123" not in msg and "key=***" in msg
+    assert "abcdef123" not in base.sanitize_error("Authorization: Bearer abcdef123")
+
+    monkeypatch.setenv("QWEATHER_API_KEY", "SECRET_KEY_123")
+
+    async def fake_boom(url, params, source, data_kind, timeout=None, retries=None):
+        return None, "err https://x?key=SECRET_KEY_123"
+
+    monkeypatch.setattr(qweather_source, "fetch_json", fake_boom)
+    out = asyncio.run(qweather_source.get_forecast(44.0, 87.0))
+    assert "SECRET_KEY_123" not in (out["record"].get("error_message") or "")

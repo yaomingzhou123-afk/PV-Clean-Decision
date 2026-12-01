@@ -45,6 +45,15 @@ ENABLE_PVGIS=0
 - 长春等地区示例坐标可直接演示；正式使用按电站实际经纬度填写。
 
 ## 六、验证
-- 单元测试：`tests/test_qweather_provider.py`（mock 响应，校验单位换算/字段映射/无 Key 报错/provider 切换/异常降级）。
-- 全量回归：`python -m pytest tests -q`（应 306 passed）。
-- 真实联网调用未在开发沙箱内验证（网络受限），请在华为云/本机配置 Key 后用真实接口联调。
+- 单元测试：`tests/test_qweather_provider.py`（mock 响应，校验单位换算/字段映射/无 Key 报错/provider 切换/异常降级/**密钥脱敏**）。
+- 全量回归：`python -m pytest tests -q`（应 **307 passed**）。
+- 本沙箱可连通和风主机，但使用 devapi 主机返回 **403**（鉴权/主机不匹配），需按下方配置控制台 API Host。
+
+## 七、常见问题：403 / 鉴权失败
+和风新版要求使用**控制台里该项目的 “API Host”**（形如 `https://<你的项目>.re.qweatherapi.com`），而不是 `devapi.qweather.com`：
+1. 登录和风控制台 → 项目管理 → 打开项目，复制 **API Host**；
+2. 确认 Key 属于同一项目、已开通“天气预报 / 空气质量”权限、账号已实名；
+3. 在 `.env` 设置 `QWEATHER_HOST=https://<你的API Host>` 后重启后端；
+4. 仍 403：Key 与主机/项目不匹配或已失效 → 重新生成 Key。
+
+> 安全：错误信息已做**密钥脱敏**（`key`/`token` 不会出现在日志、健康状态或前端证据链）。

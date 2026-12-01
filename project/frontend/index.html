@@ -923,8 +923,23 @@ function renderVerdict(m) {
   const fmtOrDash = (v, unit) => v == null ? "--" : fmt1(v) + " " + unit;
   const dqSources = (m.data_quality && m.data_quality.data_sources) || [];
   const anySim = dqSources.some(r => r.is_simulated);
+  const realSrc = dqSources.find(r => !r.is_simulated);
+  const srcName = (realSrc ? realSrc.source : (dqSources[0] && dqSources[0].source)) || "";
+  const wRec = dqSources.find(r => r.data_type === "weather_forecast");
+  const irrEstimated = !!(wRec && wRec.value && wRec.value.irradiance_estimated);
+  let dataNature;
+  if (anySim) {
+    dataNature = (realSrc ? "部分真实 / 部分降级" : "演示样例（离线模拟）") + "（非实测）";
+  } else if (/qweather/i.test(srcName)) {
+    dataNature = "和风天气（国内 · 预报）";
+  } else if (/open-meteo/i.test(srcName)) {
+    dataNature = "Open-Meteo（国外 · 预报）";
+  } else {
+    dataNature = "预报（非实况实测）";
+  }
+  if (irrEstimated) dataNature += "；辐照为晴空+云量估算（非实测）";
   $("envSummary").innerHTML =
-    envRow("数据性质", anySim ? "模拟 / 预报（非实况实测）" : "预报（非实况实测）") +
+    envRow("数据性质", dataNature) +
     envRow("平均辐照", fmtOrDash(w.avg_irradiance, "kWh/m²")) +
     envRow("未来 48h 降雨", fmtOrDash(w.rain_next48, "mm")) +
     envRow("最大风速", fmtOrDash(w.wind_max, "m/s")) +
