@@ -217,7 +217,6 @@ async def stream_decision(overrides: dict | None = None):
         decision_trace=team["decision_trace"],
     )
     # 第一轮 Decision Agent 调整过决策时，metrics 已同步写回，
-    # 第一轮 Decision Agent 调整过决策时，metrics 已同步写回，
     # 补发快照保证前端 KPI/结论与 agent_decision 事件一致
     if metrics["decision"].get("agent_adjusted"):
         yield envelope("decision_snapshot", metrics=metrics)
