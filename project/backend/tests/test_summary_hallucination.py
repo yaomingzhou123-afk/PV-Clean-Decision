@@ -117,7 +117,9 @@ def test_e2e_normal_llm_explanation_kept(monkeypatch):
 
 
 # 无 LLM：摘要为确定性事实模板，无 AI 解释
+# 显式模拟"未配置 LLM"环境（不依赖运行机器的 .env 是否配置了真实 Key）
 def test_e2e_no_llm_uses_fact_summary(monkeypatch):
+    monkeypatch.setattr(orchestrator.llm, "enabled", lambda: False)
     final = collect_final(monkeypatch, fake_chat=None)
     assert final["summary"] and final["ai_explanation"] is None
     assert final["summary_meta"]["ai_generated"] is False
