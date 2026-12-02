@@ -923,6 +923,17 @@ function renderVerdict(m) {
   const fmtOrDash = (v, unit) => v == null ? "--" : fmt1(v) + " " + unit;
   const dqSources = (m.data_quality && m.data_quality.data_sources) || [];
   const anySim = dqSources.some(r => r.is_simulated);
+  // 实证标定（Andasol-3 公开真实电站数据，P3）：从参数台账提取 calibration 对照，纯展示不改逻辑
+  const provParams = (m.provenance && m.provenance.params) || {};
+  const calRec = provParams["PARAM-recovery_efficiency"] && provParams["PARAM-recovery_efficiency"].calibration;
+  const calRate = provParams["PARAM-base_rate_per_day"] && provParams["PARAM-base_rate_per_day"].calibration;
+  let calibHtml = "";
+  if (calRec || calRate) {
+    const parts = [];
+    if (calRec) parts.push("清洗恢复效率实测 <b>" + calRec.calibrated_value + "</b>≈默认 0.95（交叉验证吻合）");
+    if (calRate) parts.push("污损速率实测 " + calRate.calibrated_value + "%/天（湿润气候对照，默认取干旱区文献 0.4）");
+    calibHtml = envRow("实证标定", parts.join("；") + "｜" + (calRec || calRate).dataset + "·" + (calRec || calRate).samples + " 条·DOI " + ((calRec || calRate).doi || "") + "（非本站实测）");
+  }
   const realSrc = dqSources.find(r => !r.is_simulated);
   const srcName = (realSrc ? realSrc.source : (dqSources[0] && dqSources[0].source)) || "";
   const wRec = dqSources.find(r => r.data_type === "weather_forecast");
@@ -943,7 +954,8 @@ function renderVerdict(m) {
     envRow("平均辐照", fmtOrDash(w.avg_irradiance, "kWh/m²")) +
     envRow("未来 48h 降雨", fmtOrDash(w.rain_next48, "mm")) +
     envRow("最大风速", fmtOrDash(w.wind_max, "m/s")) +
-    envRow("PM10 / PM2.5", (s2.pm10 == null ? "--" : fmt1(s2.pm10)) + " / " + (s2.pm2_5 == null ? "--" : fmt1(s2.pm2_5)) + " μg/m³");
+    envRow("PM10 / PM2.5", (s2.pm10 == null ? "--" : fmt1(s2.pm10)) + " / " + (s2.pm2_5 == null ? "--" : fmt1(s2.pm2_5)) + " μg/m³") +
+    calibHtml;
 
   const d3 = m.decision || {};
   if (d3.action === "insufficient_data") {
