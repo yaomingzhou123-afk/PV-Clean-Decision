@@ -46,7 +46,7 @@
 | .env.example | ✅ | `project/.env.example` |
 | .env 排除 | ✅ | .gitignore 排除，不进交付包 |
 | CI 配置 | ✅ | 路径已更新为 project/ 前缀 |
-| 测试通过 | ✅ | **296 passed**（约 105s，含 P0 决策安全 / P2A 数据溯源 / P2B 幻觉防护回归） |
+| 测试通过 | ✅ | **327 passed**（约 150s，含 P0 决策安全 / P2A 数据溯源 / P2B 幻觉防护 / Andasol-3 实证标定回归） |
 
 ## 五、README 检查
 
