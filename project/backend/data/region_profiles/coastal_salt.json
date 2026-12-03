@@ -1,0 +1,69 @@
+{
+  "profile": {
+    "profile_id": "coastal_salt",
+    "region_name": "沿海盐雾区（复用验证第二站）",
+    "description": "盐雾结垢 + 鸟粪局部硬遮挡为主，鸟粪引发热斑风险高于均匀积灰；工商业电价高，同等损失经济伤害更大。局部精准水洗 + 涂层建议。",
+    "soiling_model": "salt_bird"
+  },
+  "site": {
+    "name": "沿海分布式电站（盐雾 profile）"
+  },
+  "economics": {
+    "price_per_kwh": 0.75
+  },
+  "soiling": {
+    "base_rate_per_day": 0.003,
+    "pm10_ref": 60,
+    "pm10_factor": 0.0002
+  },
+  "water": {
+    "price_per_ton": 5,
+    "transport_cost_per_ton": 0,
+    "constraint_level": "low",
+    "constraint_note": "沿海水源充足，水价低，水资源不构成清洗方式约束"
+  },
+  "cleaning_methods": {
+    "manual_wash": {
+      "label": "人工水洗（局部精准）",
+      "cost_per_mw": 6000,
+      "water_per_mw": 7.5,
+      "recovery": 0.95,
+      "suitable_for": ["bird_droppings", "grime", "salt", "dust"],
+      "notes": "鸟粪/盐斑局部硬遮挡需局部精准水洗，热斑风险场景优先"
+    },
+    "vehicle_wash": {
+      "label": "车载半自动水洗",
+      "cost_per_mw": 8000,
+      "water_per_mw": 5,
+      "recovery": 0.95,
+      "suitable_for": ["grime", "salt", "dust"],
+      "notes": "平坦地面电站可用"
+    },
+    "dry_robot": {
+      "label": "固定式干扫机器人",
+      "cost_per_mw": 1200,
+      "water_per_mw": 0,
+      "recovery": 0.8,
+      "suitable_for": ["dust"],
+      "notes": "沿海盐雾黏性沉积干扫效果有限，仅浮尘场景适用"
+    },
+    "coating": {
+      "label": "自清洁涂层（增量建议）",
+      "cost_per_mw": 5000,
+      "water_per_mw": 0,
+      "recovery": 0.6,
+      "suitable_for": ["salt", "grime", "dust"],
+      "notes": "涂料+施工约 3-8 元/平方米、有效期 3-5 年的摊销口径（行业估算，verified=false）；作为长期建议项输出"
+    }
+  },
+  "vision": {
+    "class_map": {"dust": "浮尘积灰", "bird_droppings": "鸟粪硬遮挡", "salt": "盐雾结垢"},
+    "primary_classes": ["bird_droppings", "salt"],
+    "model_weights": "pv_coastal_v1.pt"
+  },
+  "sources": {
+    "profile_price_per_kwh": "工商业分布式自发自用电价 0.6-1.0 元/kWh 区间取 0.75（行业估算，verified=false）",
+    "profile_soiling_rate": "沿海区年化积灰损失 3%-6% 折算（CPIA 及公开研究区间，行业估算，verified=false）",
+    "profile_coating_cost": "自清洁涂层 3-8 元/平方米、回收期 2-4 年（行业估算，verified=false）"
+  }
+}

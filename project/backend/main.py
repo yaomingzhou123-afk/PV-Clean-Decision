@@ -109,6 +109,8 @@ class DecisionRequest(BaseModel):
     price_per_kwh: float = Field(ge=0.05, le=2.0, description="上网电价 元/kWh")
     cleaning_cost: float = Field(ge=0, le=10_000_000, description="清洗成本 元/次")
     scenario: Literal["demo", "live"] = "demo"
+    region_profile: str | None = Field(default=None, max_length=40, description="区域参数包 id（如 xinjiang_dust / coastal_salt），切换区域市场")
+    vision_report: str | None = Field(default=None, max_length=500, description="无人机巡检视频报告：'demo'（内置样例）或 inspection_report.json 文件路径")
 
 
 class AgentRequest(BaseModel):

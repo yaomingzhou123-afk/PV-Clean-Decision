@@ -59,6 +59,21 @@ TOOLS = [
             "required": ["config", "context"],
         },
     },
+    {
+        "name": "analyze_video",
+        "description": "解析无人机巡检视频报告（inspection_report.json）为分区污染数据与清洗工单；report_source='demo' 使用内置演示样例（断网可用），否则传报告文件路径",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "report_source": {"type": "string", "description": "'demo' 或报告 JSON 文件路径"},
+                "config": {"type": "object", "description": "电站配置（含 region 时使用对应区域成本矩阵）"},
+                "metrics": {"type": "object", "description": "已有 metrics（可选，用于交叉校验与工单收益估算）"},
+                "grid_rows": {"type": "integer", "default": 3},
+                "grid_cols": {"type": "integer", "default": 3},
+            },
+            "required": ["report_source"],
+        },
+    },
 ]
 
 
@@ -135,6 +150,39 @@ def _call_tool(name: str, args: dict) -> dict:
             raise ValueError("context 必须是对象")
         metrics = compute_metrics(config, context)
         return _text(metrics)
+    if name == "analyze_video":
+        report_source = args.get("report_source")
+        if not isinstance(report_source, str) or not report_source.strip():
+            raise ValueError("report_source 必须为非空字符串（'demo' 或报告文件路径）")
+        config = args.get("config")
+        if config is None:
+            config = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+        if not isinstance(config, dict):
+            raise ValueError("config 必须是对象")
+        metrics = args.get("metrics")
+        if metrics is not None and not isinstance(metrics, dict):
+            raise ValueError("metrics 必须是对象")
+        try:
+            grid_rows = int(args.get("grid_rows", 3))
+            grid_cols = int(args.get("grid_cols", 3))
+        except (TypeError, ValueError):
+            raise ValueError("grid_rows / grid_cols 必须是整数") from None
+        if not (1 <= grid_rows <= 10 and 1 <= grid_cols <= 10):
+            raise ValueError("grid_rows / grid_cols 必须在 1–10 之间")
+        from vision_module import attach_vision, build_vision_metrics, demo_vision_report, load_report
+
+        if report_source == "demo":
+            report = demo_vision_report()
+        else:
+            report = load_report(report_source)
+        if metrics:
+            attach_vision(metrics, config, report_source)
+            return _text({
+                "vision": metrics.get("vision"),
+                "method_plan": metrics.get("method_plan"),
+            })
+        vision = build_vision_metrics(report, config, {}, grid_rows, grid_cols)
+        return _text({"vision": vision})
     raise KeyError(f"unknown tool: {name}")
 
 

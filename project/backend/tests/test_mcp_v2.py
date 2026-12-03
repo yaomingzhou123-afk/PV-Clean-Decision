@@ -47,9 +47,10 @@ def _run_session(requests):
 
 
 def test_tool_definitions_match_execution_paths():
-    """工具定义与 _call_tool 分支一一对应，不虚构工具。"""
+    """工具定义与 _call_tool 分支一一对应，不虚构工具。
+    v4.0 新增 analyze_video（无人机巡检视频解析，有对应执行分支）。"""
     names = {t["name"] for t in TOOLS}
-    assert names == {"get_site_data", "search_knowledge", "calc_economics"}
+    assert names == {"get_site_data", "search_knowledge", "calc_economics", "analyze_video"}
     for tool in TOOLS:
         assert tool["description"]
         assert isinstance(tool["inputSchema"], dict)

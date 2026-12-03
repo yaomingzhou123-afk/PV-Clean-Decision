@@ -1,0 +1,71 @@
+{
+  "profile": {
+    "profile_id": "xinjiang_dust",
+    "region_name": "西北沙尘区（新疆主场）",
+    "description": "沙尘与戈壁扬尘主导；和田一带年浮尘天气约 200 天，雨水少、自清洁弱。干扫为主 + 清洗时点精细优化。",
+    "soiling_model": "dust_accumulation"
+  },
+  "site": {
+    "name": "准东光伏电站（新疆沙尘 profile）"
+  },
+  "economics": {
+    "price_per_kwh": 0.25
+  },
+  "soiling": {
+    "base_rate_per_day": 0.005,
+    "pm10_ref": 90,
+    "pm10_factor": 0.0004
+  },
+  "water": {
+    "price_per_ton": 30,
+    "transport_cost_per_ton": 40,
+    "constraint_level": "high",
+    "constraint_note": "沙戈荒区水源匮乏，运距远，运水综合成本 30-100 元/吨（行业估算）"
+  },
+  "cleaning_methods": {
+    "dry_robot": {
+      "label": "固定式干扫机器人",
+      "cost_per_mw": 1200,
+      "water_per_mw": 0,
+      "recovery": 0.8,
+      "suitable_for": ["dust"],
+      "notes": "边际成本 500-1500 元/MW/次区间取中值，零耗水，只清浮尘"
+    },
+    "manual_wash": {
+      "label": "人工水洗",
+      "cost_per_mw": 6000,
+      "water_per_mw": 7.5,
+      "recovery": 0.95,
+      "suitable_for": ["dust", "bird_droppings", "grime"],
+      "notes": "3000-6000 元/MW 区间取中值，鸟粪结垢仍需水洗兜底"
+    },
+    "vehicle_wash": {
+      "label": "车载半自动水洗",
+      "cost_per_mw": 8000,
+      "water_per_mw": 5,
+      "recovery": 0.95,
+      "suitable_for": ["dust", "grime"],
+      "notes": "适合平坦大基地，依赖道路与水源"
+    },
+    "manual_dry": {
+      "label": "人工干式拖擦",
+      "cost_per_mw": 4500,
+      "water_per_mw": 0.3,
+      "recovery": 0.7,
+      "suitable_for": ["dust"],
+      "notes": "极度缺水时干扫机器人覆盖不到的区域的替代方案"
+    }
+  },
+  "vision": {
+    "class_map": {"dust": "浮尘积灰", "bird_droppings": "鸟粪硬遮挡"},
+    "primary_classes": ["dust"],
+    "model_weights": "pv_dust_v1.pt"
+  },
+  "sources": {
+    "profile_base_rate_per_day": "西北干旱区年化污损损失 5%-10% 折算的日累积速率（NREL/CPIA 区间，行业估算，verified=false）",
+    "profile_price_per_kwh": "新疆燃煤标杆上网电价约 0.25 元/kWh（政策口径）",
+    "profile_water_transport": "沙戈荒运水综合成本 30-100 元/吨（行业估算，verified=false）",
+    "profile_dry_robot_cost": "干式清扫机器人边际成本 500-1500 元/MW/次（对标 Ecoppia 及国内厂商公开口径，行业估算，verified=false）",
+    "profile_manual_wash_cost": "人工水洗 3000-6000 元/MW/次（公开招标区间，行业估算，verified=false）"
+  }
+}

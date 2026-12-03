@@ -1,0 +1,61 @@
+{
+  "profile": {
+    "profile_id": "desert_scarcity",
+    "region_name": "沙戈荒大基地（疆内延伸，极度缺水）",
+    "description": "沙尘 + 极度缺水；机器人干扫为主 + 按需水洗兜底。运水综合成本高企，水账进入方式选择硬约束。",
+    "soiling_model": "dust_accumulation"
+  },
+  "site": {
+    "name": "沙戈荒大基地电站（极度缺水 profile）"
+  },
+  "economics": {
+    "price_per_kwh": 0.22
+  },
+  "soiling": {
+    "base_rate_per_day": 0.006,
+    "pm10_ref": 100,
+    "pm10_factor": 0.0005
+  },
+  "water": {
+    "price_per_ton": 50,
+    "transport_cost_per_ton": 80,
+    "constraint_level": "extreme",
+    "constraint_note": "远离水源，水车运水综合成本可达 30-100 元/吨上限区间，水洗仅作鸟粪/结垢兜底"
+  },
+  "cleaning_methods": {
+    "dry_robot": {
+      "label": "固定式干扫机器人",
+      "cost_per_mw": 1200,
+      "water_per_mw": 0,
+      "recovery": 0.8,
+      "suitable_for": ["dust"],
+      "notes": "沙戈荒大基地主力方案，高频维持性清扫，零耗水"
+    },
+    "manual_dry": {
+      "label": "人工干式拖擦",
+      "cost_per_mw": 4500,
+      "water_per_mw": 0.3,
+      "recovery": 0.7,
+      "suitable_for": ["dust"],
+      "notes": "机器人未覆盖区域的干式兜底"
+    },
+    "manual_wash": {
+      "label": "人工水洗（按需兜底）",
+      "cost_per_mw": 6000,
+      "water_per_mw": 7.5,
+      "recovery": 0.95,
+      "suitable_for": ["bird_droppings", "grime", "dust"],
+      "notes": "仅鸟粪结垢等干扫无效污染的兜底方案，水成本极高时按 severity 阈值触发"
+    }
+  },
+  "vision": {
+    "class_map": {"dust": "浮尘积灰", "bird_droppings": "鸟粪硬遮挡"},
+    "primary_classes": ["dust"],
+    "model_weights": "pv_dust_v1.pt"
+  },
+  "sources": {
+    "profile_price_per_kwh": "沙戈荒大基地低电价口径约 0.22 元/kWh（行业估算，verified=false）",
+    "profile_soiling_rate": "沙尘区年化损失 5%-10% 上限取值，日累积速率上调（行业估算，verified=false）",
+    "profile_water_extreme": "运水综合成本取 30-100 元/吨区间上限（行业估算，verified=false）"
+  }
+}

@@ -47,6 +47,16 @@ _VETO_ACTION_MAP = {"weather": "defer", "interval": "hold", "data_quality": "ins
 
 _ANALYSIS_AGENTS = ("weather", "soiling", "pv_performance", "economics", "safety")
 
+# V4.0：视觉链路新增 Agent（条件注入——仅当 metrics["vision"].available 为真时执行；
+# 无视觉数据时保持原七 Agent 序列不变，旧回归用例零影响）。
+# 注意：不写入 AGENT_TEAM_META，避免改变 session_start 事件的七 Agent 名单（P0-7 断言）。
+VISION_AGENT_META = {
+    "vision": {"name": "Vision Agent", "goal": "解析无人机巡检视频的分区污染分布，与污损估算交叉校验，标注 vision_estimate 口径"},
+    "method": {"name": "Cleaning Method Agent", "goal": "依据污染类型分布、水资源约束与区域成本矩阵，复核分区清洗工单（数值来自 method_model 确定性计算）"},
+}
+
+_ALL_AGENT_META = {**AGENT_TEAM_META, **VISION_AGENT_META}
+
 
 def _now() -> float:
     return round(time.time(), 3)
@@ -87,8 +97,8 @@ def _result(
 ) -> dict:
     return {
         "agent_name": agent,
-        "role": AGENT_TEAM_META[agent]["name"],
-        "goal": AGENT_TEAM_META[agent]["goal"],
+        "role": _ALL_AGENT_META[agent]["name"],
+        "goal": _ALL_AGENT_META[agent]["goal"],
         "status": status,
         "conclusion": conclusion,
         "evidence": evidence,
@@ -490,6 +500,148 @@ def run_economics_agent(metrics: dict, config: dict) -> dict:
 
 
 # ---------------------------------------------------------------------------
+# 4.5 Vision Agent（V4.0 视觉链路，条件注入）+ Cleaning Method Agent
+# ---------------------------------------------------------------------------
+
+def _vision_data_sources(metrics: dict) -> list:
+    v = metrics.get("vision") or {}
+    return [{
+        "source": v.get("source") or "uav_video_vision",
+        "data_kind": "vision_estimate",
+        "is_simulated": bool(v.get("is_simulated")),
+        "status": "ok" if v.get("available") else "unavailable",
+        "fetched_at": v.get("analyzed_at"),
+        "valid_time": v.get("report_video"),
+    }]
+
+
+def run_vision_agent(metrics: dict, config: dict) -> dict:
+    """视觉核查官：无人机视频实证 ↔ 污损估算交叉校验（仅解释 vision_module 输出，不自行计算）。"""
+    v = metrics.get("vision") or {}
+    sources = _vision_data_sources(metrics)
+    if not v.get("available"):
+        return _result(
+            "vision",
+            f"视觉链路不可用：{v.get('reason') or '未提供无人机巡检视频报告'}。本次决策仅依据气象与污损估算，无视觉实证。",
+            [_ev("vision_available", False, True, "-", "unavailable")],
+            sources,
+            ["无人机巡检视频为可选输入，缺失时决策链路自动降级为七 Agent 序列"],
+            ["无视觉证据时无法区分均匀积灰与局部硬遮挡"],
+            "vision_unavailable",
+            None,
+            {"vision": {"available": False, "reason": v.get("reason")}},
+            status="skipped",
+        )
+
+    zones = v.get("zones") or []
+    heavy_ids = v.get("heavy_zone_ids") or []
+    cross = v.get("cross_check") or {}
+    per_class = v.get("per_class") or {}
+    class_desc = "、".join(f"{k}×{n}" for k, n in per_class.items()) or "无"
+    if cross.get("conflict"):
+        conclusion = (
+            f"无人机视频共解析 {v.get('total_detections')} 处污染（{class_desc}），"
+            f"{len(zones)} 个分区中 {len(heavy_ids)} 个重度（{('、'.join(heavy_ids)) or '无'}）。"
+            f"与污损估算交叉校验发现不一致：{cross.get('reason')} 本 Agent 无否决权，已标记 data_conflict 供仲裁保守参考。"
+            f"视觉结果为 vision_estimate（模型推理），非人工核验实测。"
+        )
+        recommendation = "data_conflict"
+        confidence = 0.7
+    else:
+        conclusion = (
+            f"无人机视频共解析 {v.get('total_detections')} 处污染（{class_desc}），"
+            f"{len(zones)} 个分区中 {len(heavy_ids)} 个重度（{('、'.join(heavy_ids)) or '无'}），"
+            f"污染覆盖面积占比 {round((v.get('affected_area_ratio') or 0) * 100, 1)}%。"
+            f"视觉证据与污损估算结论一致（估算损失 {cross.get('soiling_loss_pct')}%）。"
+            f"视觉结果为 vision_estimate（模型推理），非人工核验实测。"
+        )
+        recommendation = "vision_confirmed"
+        confidence = 0.85
+    evidence = [
+        _ev("vision_total_detections", v.get("total_detections"), None, "处", "reference"),
+        _ev("vision_heavy_zones", len(heavy_ids), 0, "个", "above" if heavy_ids else "within"),
+        _ev("vision_affected_area_pct", round((v.get("affected_area_ratio") or 0) * 100, 1), 0, "%", "above" if (v.get("affected_area_ratio") or 0) > 0 else "within"),
+        _ev("vision_soiling_conflict", bool(cross.get("conflict")), False, "-", "mismatch" if cross.get("conflict") else "within"),
+    ]
+    return _result(
+        "vision",
+        conclusion,
+        evidence,
+        sources,
+        (v.get("assumptions") or [])[:3],
+        (v.get("limitations") or [])[:3],
+        recommendation,
+        confidence,
+        {"vision": {"total_detections": v.get("total_detections"), "per_class": per_class, "heavy_zone_ids": heavy_ids, "cross_check_conflict": bool(cross.get("conflict")), "is_simulated": bool(v.get("is_simulated"))}},
+    )
+
+
+def run_method_agent(metrics: dict, config: dict) -> dict:
+    """清洗方案官：复核 method_model 生成的分区清洗工单（本 Agent 仅复核与解释，不自行计算金额）。"""
+    plan = metrics.get("method_plan") or {}
+    v = metrics.get("vision") or {}
+    sources = _vision_data_sources(metrics)
+    region = (config.get("region") or {})
+    if not plan.get("available"):
+        return _result(
+            "method",
+            f"分区清洗工单不可用：{plan.get('reason') or '视觉数据缺失'}。清洗方式建议退化为全站口径（economics Agent 的全站经济性结论仍有效）。",
+            [_ev("work_order_available", False, True, "-", "unavailable")],
+            sources,
+            ["工单生成依赖视觉分区数据，缺失时本 Agent 跳过"],
+            ["无分区信息时无法输出方式级建议"],
+            "plan_unavailable",
+            None,
+            {"method_plan": {"available": False, "reason": plan.get("reason")}},
+            status="skipped",
+        )
+
+    totals = plan.get("totals") or {}
+    water = plan.get("water_account") or {}
+    distribution = plan.get("method_distribution") or {}
+    dist_desc = "、".join(f"{k}×{v}区" for k, v in distribution.items()) or "无"
+    savings = totals.get("savings_vs_full_wash") or 0
+    savings_pct = totals.get("savings_pct")
+    conclusion = (
+        f"按区域成本矩阵（{region.get('region_name') or '默认矩阵'}，水资源约束 {water.get('constraint_level')}）"
+        f"生成分区清洗工单：{totals.get('planned_zone_count')} 个分区（{dist_desc}），"
+        f"工单成本 {totals.get('cost')} 元、用水 {totals.get('water_tons')} 吨（水费 {totals.get('water_cost')} 元），"
+        f"较全站{totals.get('baseline_method')}基线（{totals.get('baseline_cost')} 元）节省 {savings} 元"
+        f"（{savings_pct}%）、节水 {water.get('water_saved_tons')} 吨。"
+        f"以上由确定性模块（method_model）计算，本 Agent 仅复核与解释，不自行计算金额。"
+    )
+    margin = abs(savings) / max(totals.get("baseline_cost") or 1, 1)
+    confidence = round(min(0.99, 0.6 + 0.4 * min(1.0, margin)), 2)
+    evidence = [
+        _ev("work_order_cost", totals.get("cost"), totals.get("baseline_cost"), "元", "below" if (totals.get("cost") or 0) < (totals.get("baseline_cost") or 0) else "above"),
+        _ev("work_order_water_tons", totals.get("water_tons"), totals.get("baseline_water_tons"), "吨", "below" if (totals.get("water_tons") or 0) < (totals.get("baseline_water_tons") or 0) else "above"),
+        _ev("work_order_savings", savings, 0, "元", "above" if savings > 0 else "within"),
+    ]
+    return _result(
+        "method",
+        conclusion,
+        evidence,
+        sources,
+        (plan.get("assumptions") or [])[:3],
+        (plan.get("limitations") or [])[:2],
+        "zonal_plan_profitable" if savings > 0 else "zonal_plan_not_saving",
+        confidence,
+        {
+            "method_plan": {
+                "planned_zone_count": totals.get("planned_zone_count"),
+                "cost": totals.get("cost"),
+                "water_tons": totals.get("water_tons"),
+                "savings_vs_full_wash": savings,
+                "savings_pct": savings_pct,
+                "method_distribution": distribution,
+            },
+            "vision_available": bool(v.get("available")),
+            "region_profile": region.get("profile_id"),
+        },
+    )
+
+
+# ---------------------------------------------------------------------------
 # 5. Operation & Safety Agent（否决权）
 # ---------------------------------------------------------------------------
 
@@ -790,17 +942,30 @@ def run_decision_agent(metrics: dict, config: dict, agent_results: list) -> dict
 # ---------------------------------------------------------------------------
 
 async def run_team(metrics: dict, config: dict) -> dict:
-    """按顺序执行 7 个 Agent。返回全部结构化结果与最终裁决。
-    LLM 不可用时规则链路独立完成（llm_enhanced=False）。"""
+    """按顺序执行 Agent 团队。返回全部结构化结果与最终裁决。
+    LLM 不可用时规则链路独立完成（llm_enhanced=False）。
+
+    V4.0 条件注入：当 metrics["vision"].available 为真时执行九 Agent 序列
+    （Vision 在 Soiling 之后、Method 在 Economics 之后）；否则保持原七 Agent
+    序列，与 v3 行为完全一致（旧回归用例零影响）。
+    """
     results: list[dict] = []
     order = []
-    for agent_id, fn in (
+    vision_enabled = bool((metrics.get("vision") or {}).get("available"))
+    sequence = [
         ("weather", run_weather_agent),
         ("soiling", run_soiling_agent),
+    ]
+    if vision_enabled:
+        sequence.append(("vision", run_vision_agent))
+    sequence += [
         ("pv_performance", run_pv_performance_agent),
         ("economics", run_economics_agent),
-        ("safety", run_safety_agent),
-    ):
+    ]
+    if vision_enabled:
+        sequence.append(("method", run_method_agent))
+    sequence.append(("safety", run_safety_agent))
+    for agent_id, fn in sequence:
         raw = fn(metrics, config)
         validated = _validate_result(raw)
         if validated is None:
@@ -1078,12 +1243,19 @@ def to_speak_event(result: dict, stance: str | None = None) -> dict:
         "approve": "support",
         "reject": "object",
         "flag": "propose",
+        # V4.0 视觉链路 Agent 的 stance 映射
+        "vision_confirmed": "support",
+        "data_conflict": "object",
+        "vision_unavailable": "propose",
+        "zonal_plan_profitable": "support",
+        "zonal_plan_not_saving": "object",
+        "plan_unavailable": "propose",
     }
     recommendation = result.get("recommendation", "")
     stance = stance or stance_map.get(recommendation, "propose")
     if recommendation.startswith("final_"):
         stance = "propose"
-    meta = AGENT_TEAM_META.get(result["agent_name"], {"name": result.get("role", result["agent_name"]), "goal": ""})
+    meta = _ALL_AGENT_META.get(result["agent_name"], {"name": result.get("role", result["agent_name"]), "goal": ""})
     return {
         "type": "agent_speak",
         "agent": result["agent_name"],

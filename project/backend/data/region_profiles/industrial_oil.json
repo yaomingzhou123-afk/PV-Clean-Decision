@@ -1,0 +1,60 @@
+{
+  "profile": {
+    "profile_id": "industrial_oil",
+    "region_name": "工业污染区（复用验证第三站）",
+    "description": "油性沉积 + 霾颗粒，冬季采暖季积灰速率显著上升；水洗 + 清洗剂为主，冬季加密评估频次。",
+    "soiling_model": "oil_deposit"
+  },
+  "site": {
+    "name": "工业区电站（油污 profile）"
+  },
+  "economics": {
+    "price_per_kwh": 0.6
+  },
+  "soiling": {
+    "base_rate_per_day": 0.004,
+    "pm10_ref": 75,
+    "pm10_factor": 0.0003
+  },
+  "water": {
+    "price_per_ton": 8,
+    "transport_cost_per_ton": 10,
+    "constraint_level": "medium",
+    "constraint_note": "工业水源可得但排放需处理，中约束"
+  },
+  "cleaning_methods": {
+    "manual_wash": {
+      "label": "人工水洗 + 清洗剂",
+      "cost_per_mw": 6000,
+      "water_per_mw": 7.5,
+      "recovery": 0.95,
+      "suitable_for": ["grime", "oil", "dust", "bird_droppings"],
+      "notes": "油性沉积需清洗剂辅助，人工精细作业"
+    },
+    "vehicle_wash": {
+      "label": "车载半自动水洗",
+      "cost_per_mw": 8000,
+      "water_per_mw": 5,
+      "recovery": 0.95,
+      "suitable_for": ["grime", "oil", "dust"],
+      "notes": "大面积均匀油污的主力方案"
+    },
+    "dry_robot": {
+      "label": "固定式干扫机器人",
+      "cost_per_mw": 1200,
+      "water_per_mw": 0,
+      "recovery": 0.6,
+      "suitable_for": ["dust"],
+      "notes": "对黏性油污几乎无效，仅轻度浮尘适用（恢复率下调）"
+    }
+  },
+  "vision": {
+    "class_map": {"dust": "浮尘积灰", "bird_droppings": "鸟粪硬遮挡", "grime": "油性结垢"},
+    "primary_classes": ["grime", "dust"],
+    "model_weights": "pv_industrial_v1.pt"
+  },
+  "sources": {
+    "profile_price_per_kwh": "工商业电价中值口径（行业估算，verified=false）",
+    "profile_soiling_rate": "工业污染区年化损失 4%-8%（CPIA 及公开研究区间，行业估算，verified=false）"
+  }
+}

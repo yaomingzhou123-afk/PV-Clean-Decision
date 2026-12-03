@@ -45,6 +45,31 @@ def load_config(overrides: dict | None = None) -> dict:
         elif key == "cleaning_cost":
             config["economics"]["cleaning_cost"] = float(value)
     config["scenario"] = overrides.get("scenario", "demo")
+    # V4.0 区域参数包：region_profile 指定时加载对应区域配置（三层复用 L1 参数层）
+    region_profile_id = overrides.get("region_profile")
+    if region_profile_id:
+        from region_profile import load_config_with_profile
+
+        config = load_config_with_profile(region_profile_id, base_config=config)
+        # 重新应用用户显式覆盖（用户输入优先级高于区域包默认值）
+        for key in ("capacity_mw", "days_since_clean", "price_per_kwh", "cleaning_cost"):
+            value = overrides.get(key)
+            if value is None:
+                continue
+            if key == "capacity_mw":
+                config["site"]["capacity_mw"] = float(value)
+            elif key == "days_since_clean":
+                config["site"]["days_since_clean"] = int(value)
+            elif key == "price_per_kwh":
+                config["economics"]["price_per_kwh"] = float(value)
+            elif key == "cleaning_cost":
+                config["economics"]["cleaning_cost"] = float(value)
+    # V4.0 视觉链路：vision_report 指定时注入无人机巡检视频报告
+    vision_report = overrides.get("vision_report")
+    if vision_report is not None:
+        if not isinstance(vision_report, str) or not vision_report.strip():
+            raise ValueError("vision_report 必须是非空字符串（'demo' 或报告文件路径）")
+        config["vision_report"] = vision_report
     return config
 
 
@@ -293,6 +318,32 @@ async def stream_decision(overrides: dict | None = None):
         if mcp:
             await asyncio.to_thread(mcp.close)
             mcp = None
+
+    # V4.0 视觉链路注入：config.vision_report 指定时，把无人机巡检视频解析结果
+    # 写入 metrics["vision"] + metrics["method_plan"]，Agent 团队自动切换为九 Agent 序列。
+    # 报告缺失/损坏 → available=False 显式降级，链路回到七 Agent（绝不静默失败）。
+    if config.get("vision_report"):
+        from vision_module import attach_vision
+
+        try:
+            attach_vision(metrics, config, config["vision_report"])
+        except Exception as e:
+            logger.warning("视觉数据注入失败，降级为七 Agent 序列：%s: %s", type(e).__name__, e)
+            metrics["vision"] = {"available": False, "estimate_type": "vision_unavailable", "reason": f"{type(e).__name__}: {e}"}
+        if metrics.get("vision", {}).get("available"):
+            yield envelope(
+                "vision_loaded",
+                trace_id=trace_id,
+                vision={
+                    "source": metrics["vision"].get("source"),
+                    "is_simulated": metrics["vision"].get("is_simulated"),
+                    "total_detections": metrics["vision"].get("total_detections"),
+                    "per_class": metrics["vision"].get("per_class"),
+                    "heavy_zone_ids": metrics["vision"].get("heavy_zone_ids"),
+                    "cross_check": metrics["vision"].get("cross_check"),
+                },
+                method_plan=metrics.get("method_plan"),
+            )
 
     yield envelope(
         "data_loaded",
