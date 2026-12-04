@@ -598,6 +598,7 @@
   .wo-card { background: var(--panel-2); border: 1px solid var(--line); border-left: 3px solid var(--gold); border-radius: 6px; padding: 8px; margin-top: 6px; font-size: 11px; }
   .wo-card .hd { display: flex; justify-content: space-between; margin-bottom: 4px; gap: 8px; }
   .wo-card .m { color: var(--text-2); }
+  .wo-card.deferred { border-left-color: var(--red); opacity: .85; }
   .check-line { display: flex; align-items: center; gap: 8px; margin-top: 6px; }
   .check-line input[type="checkbox"] { width: auto; }
   .vision-upload { margin-top: 8px; }
@@ -689,6 +690,8 @@
           <option value="industrial_oil">工业油污</option>
         </select>
         <label class="check-line"><input type="checkbox" id="useVision" checked /> 启用视觉巡检（演示样板）</label>
+        <label>可用水量上限（吨，可选）</label>
+        <input id="waterBudget" type="number" min="0" step="1" placeholder="留空=不限" />
         <div class="vision-upload">
           <input type="file" id="visionFile" accept="image/*,.json" hidden />
           <button class="ghost" id="visionUploadBtn" type="button">上传照片/报告分析</button>
@@ -1307,6 +1310,14 @@ function renderWorkOrder(m) {
     '<div class="wo-card"><div class="hd"><b>' + esc(z.zone_id) + ' · ' + esc(ZONE_CLASS_LABEL[z.severity_level] || z.severity_level) + '</b><span>' + esc(z.method_label) + '</span></div>' +
     '<div class="m">' + esc(z.dominant_class_label || "污染") + ' · 容量 ' + esc(z.zone_capacity_mw) + ' MW · 成本 ' + esc(fmt(z.method_cost)) + ' 元 · 用水 ' + esc(z.method_water_tons) + ' 吨</div></div>'
   ).join("") || '<div class="empty">无需要清洗的分区</div>';
+  const deferredCards = (p.zones_deferred || []).map(z =>
+    '<div class="wo-card deferred"><div class="hd"><b>' + esc(z.zone_id) + ' · 水不足顺延</b><span>' + esc(z.method_label) + '</span></div>' +
+    '<div class="m">需水 ' + esc(z.method_water_tons) + ' 吨 · 预计损失 ' + (z.est_zone_revenue == null ? "--" : esc(fmt(z.est_zone_revenue)) + ' 元') + '</div></div>'
+  ).join("");
+  const wo = p.water_optimization || {};
+  const waterLine = wo.enabled
+    ? '<div class="vision-note">水预算上限 ' + esc(fmt1(wo.budget_tons)) + ' 吨 · 已用 ' + esc(fmt1(wo.used_tons)) + ' 吨（' + esc(wo.utilization_pct == null ? "--" : wo.utilization_pct) + '%）· 超预算顺延 ' + esc(wo.deferred_zone_count) + ' 个分区</div>'
+    : '<div class="vision-note">未设水量上限：按全部可清洗分区出单</div>';
   el.innerHTML =
     '<div class="vision-head"><div class="t">分区清洗工单（' + esc(t.planned_zone_count == null ? zones.length : t.planned_zone_count) + ' 个分区）</div><span class="ev pass">model_estimate</span></div>' +
     '<div class="wo-totals">' +
@@ -1314,7 +1325,7 @@ function renderWorkOrder(m) {
       kpi("清洗总用水", esc(fmt(t.water_tons)) + " 吨") +
       kpi("对比全站水洗节省", esc(fmt(t.savings_vs_full_wash)) + " 元（" + esc(t.savings_pct == null ? "--" : t.savings_pct) + "%）") +
       kpi("预计挽回收益", t.est_recoverable_revenue == null ? "--" : esc(fmt(t.est_recoverable_revenue)) + " 元") +
-    "</div>" + cards +
+    "</div>" + waterLine + cards + deferredCards +
     '<div class="vision-note" style="color:var(--gold)">工单为模型估算（单价/水量来自区域 profile），需以清洗服务商合同价校准。</div>';
 }
 
@@ -1330,6 +1341,7 @@ async function uploadVisionFile(file) {
   fd.append("cleaning_cost", $("cost").value);
   fd.append("scenario", $("scenario").value);
   if ($("regionProfile") && $("regionProfile").value) fd.append("region_profile", $("regionProfile").value);
+  if ($("waterBudget") && $("waterBudget").value !== "") fd.append("water_budget_tons", $("waterBudget").value);
   try {
     const resp = await fetch("/api/vision/upload", { method: "POST", body: fd });
     if (!resp.ok) {
@@ -1750,7 +1762,8 @@ async function run() {
     cleaning_cost: num($("cost").value),
     scenario: $("scenario").value,
     region_profile: $("regionProfile") && $("regionProfile").value ? $("regionProfile").value : null,
-    vision_report: $("useVision") && $("useVision").checked ? "demo" : null
+    vision_report: $("useVision") && $("useVision").checked ? "demo" : null,
+    water_budget_tons: $("waterBudget") && $("waterBudget").value !== "" ? Number($("waterBudget").value) : null
   };
   state.opinions = [];
   state.metrics = null;

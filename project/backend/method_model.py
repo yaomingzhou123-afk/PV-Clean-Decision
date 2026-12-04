@@ -76,6 +76,76 @@ def select_method(zone: dict, methods: dict, water: dict) -> str | None:
     return None
 
 
+def _water_priority_key(zone: dict):
+    """排序键：零耗水分区优先，其余按“挽回收益 / 耗水”降序。"""
+    water_tons = zone.get("method_water_tons") or 0
+    revenue = zone.get("est_zone_revenue")
+    if revenue is None:
+        revenue = zone.get("est_recover_share") or 0
+    if water_tons <= 0:
+        return (0, 0.0, -revenue)
+    return (1, -(revenue / water_tons), 0.0)
+
+
+def _water_optimization_meta(budget, selected: list, deferred: list) -> dict:
+    used = round(sum((z.get("method_water_tons") or 0) for z in selected), 1)
+    deferred_revenue = round(sum((z.get("est_zone_revenue") or 0) for z in deferred), 0)
+    if budget is None:
+        return {
+            "enabled": False,
+            "strategy": "unconstrained",
+            "budget_tons": None,
+            "used_tons": used,
+            "remaining_tons": None,
+            "utilization_pct": None,
+            "selected_zone_count": len(selected),
+            "deferred_zone_count": 0,
+            "deferred_zone_ids": [],
+            "deferred_est_revenue": 0,
+            "note": "未设水量上限：按全部可清洗分区出单；设置 budget_tons 后按单位水挽回收益降序在预算内裁剪",
+        }
+    budget_value = float(budget)
+    return {
+        "enabled": True,
+        "strategy": "max_revenue_per_water_greedy",
+        "budget_tons": round(budget_value, 1),
+        "used_tons": used,
+        "remaining_tons": round(budget_value - used, 1),
+        "utilization_pct": round(used / budget_value * 100, 1) if budget_value > 0 else None,
+        "selected_zone_count": len(selected),
+        "deferred_zone_count": len(deferred),
+        "deferred_zone_ids": [z.get("zone_id") for z in deferred],
+        "deferred_est_revenue": deferred_revenue,
+        "note": "水量预算约束：零耗水分区优先，其余按挽回收益/耗水降序贪心纳入，超预算分区顺延（水不足）",
+    }
+
+
+def _apply_water_budget(plan_zones: list, budget: float) -> tuple[list, list, dict]:
+    """在总水量预算内做贪心选择，返回 (选中, 顺延, 优化元数据)。"""
+    order = {z.get("zone_id"): idx for idx, z in enumerate(plan_zones)}
+    selected, deferred = [], []
+    used = 0.0
+    rank = 1
+    for zone in sorted(plan_zones, key=_water_priority_key):
+        water_tons = zone.get("method_water_tons") or 0
+        revenue = zone.get("est_zone_revenue")
+        zone["water_priority_rank"] = rank
+        zone["water_zero_use"] = water_tons <= 0
+        zone["water_efficiency_yuan_per_ton"] = (
+            None if water_tons <= 0 else round((revenue or 0) / water_tons, 1)
+        )
+        rank += 1
+        if used + water_tons <= float(budget) + 1e-9:
+            used += water_tons
+            selected.append(zone)
+        else:
+            zone["defer_reason"] = "water_budget_exceeded"
+            deferred.append(zone)
+    selected.sort(key=lambda z: order.get(z.get("zone_id"), 0))
+    deferred.sort(key=lambda z: order.get(z.get("zone_id"), 0))
+    return selected, deferred, _water_optimization_meta(budget, selected, deferred)
+
+
 def build_work_order(metrics: dict, config: dict) -> dict:
     """分区清洗工单：视觉分区 + 区域成本矩阵 → 可执行清洗方案（确定性计算）。
 
@@ -112,6 +182,10 @@ def build_work_order(metrics: dict, config: dict) -> dict:
         cost = round(meta.get("cost_per_mw", 0) * zone_mw, 0)
         water_tons = round(meta.get("water_per_mw", 0) * zone_mw, 1)
         est_recover_share = round(severity * (meta.get("recovery", 0.9)), 3)
+        zone_rev = (
+            round(recoverable_mwh_day * 1000 * price * horizon * est_recover_share, 0)
+            if recoverable_mwh_day else None
+        )
         plan_zones.append({
             "zone_id": zone.get("zone_id"),
             "severity": severity,
@@ -125,8 +199,16 @@ def build_work_order(metrics: dict, config: dict) -> dict:
             "method_cost": cost,
             "method_water_tons": water_tons,
             "est_recover_share": est_recover_share,
+            "est_zone_revenue": zone_rev,
             "recovery": meta.get("recovery"),
         })
+
+    budget = water.get("budget_tons")
+    deferred_zones = []
+    if budget is not None:
+        plan_zones, deferred_zones, water_opt = _apply_water_budget(plan_zones, float(budget))
+    else:
+        water_opt = _water_optimization_meta(None, plan_zones, [])
 
     total_cost = round(sum(z["method_cost"] for z in plan_zones), 0)
     total_water = round(sum(z["method_water_tons"] for z in plan_zones), 1)
@@ -158,6 +240,8 @@ def build_work_order(metrics: dict, config: dict) -> dict:
         "grid": vision.get("grid"),
         "zones_planned": plan_zones,
         "zones_skipped": [z.get("zone_id") for z in zones if (z.get("severity") or 0) < MIN_ZONE_SEVERITY],
+        "zones_deferred": deferred_zones,
+        "water_optimization": water_opt,
         "totals": {
             "planned_zone_count": len(plan_zones),
             "cost": total_cost,
@@ -170,6 +254,8 @@ def build_work_order(metrics: dict, config: dict) -> dict:
             "baseline_water_tons": baseline_water,
             "savings_vs_full_wash": savings,
             "savings_pct": round(savings / baseline_cost * 100, 1) if baseline_cost > 0 else None,
+            "deferred_zone_count": len(deferred_zones),
+            "deferred_est_revenue": water_opt.get("deferred_est_revenue"),
         },
         "water_account": {
             "price_per_ton": water_price,
@@ -180,6 +266,12 @@ def build_work_order(metrics: dict, config: dict) -> dict:
             "total_cost": water_cost,
             "baseline_tons": baseline_water,
             "water_saved_tons": round(baseline_water - total_water, 1),
+            "budget_tons": budget,
+            "budget_used_tons": total_water,
+            "budget_remaining_tons": round(float(budget) - total_water, 1) if budget is not None else None,
+            "budget_utilization_pct": water_opt.get("utilization_pct"),
+            "deferred_zone_count": len(deferred_zones),
+            "deferred_water_tons": round(sum(z["method_water_tons"] for z in deferred_zones), 1),
         },
         "method_distribution": method_distribution,
         "assumptions": [

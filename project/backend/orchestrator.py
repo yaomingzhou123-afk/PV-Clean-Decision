@@ -70,6 +70,17 @@ def load_config(overrides: dict | None = None) -> dict:
         if not isinstance(vision_report, str) or not vision_report.strip():
             raise ValueError("vision_report 必须是非空字符串（'demo' 或报告文件路径）")
         config["vision_report"] = vision_report
+    # 水资源成本：可选的总水量上限（吨），在预算内按收益/耗水优化出单
+    water_budget = overrides.get("water_budget_tons")
+    if water_budget is not None:
+        water = config.get("water")
+        if not isinstance(water, dict):
+            water = {}
+        water.setdefault("price_per_ton", 30)
+        water.setdefault("transport_cost_per_ton", 40)
+        water.setdefault("constraint_level", "high")
+        water["budget_tons"] = float(water_budget)
+        config["water"] = water
     return config
 
 

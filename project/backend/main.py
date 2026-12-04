@@ -142,6 +142,7 @@ class DecisionRequest(BaseModel):
     scenario: Literal["demo", "live"] = "demo"
     region_profile: str | None = Field(default=None, max_length=40, description="区域参数包 id（如 xinjiang_dust / coastal_salt），切换区域市场")
     vision_report: str | None = Field(default=None, max_length=500, description="无人机巡检视频报告：'demo'（内置样例）或 inspection_report.json 文件路径")
+    water_budget_tons: float | None = Field(default=None, ge=0, le=1_000_000, description="可用水量上限（吨），留空=不限；设置后按单位水挽回收益优化出单")
 
 
 class AgentRequest(BaseModel):
