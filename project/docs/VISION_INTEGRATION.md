@@ -77,3 +77,25 @@ Docker 部署若需真实推理，重建镜像前把该文件加入构建（或�
 - 加分：现场拍照上传、模型实时推理。
 - 若漏检/误检：坦诚说明“样本偏离训练分布，反映泛化边界，落地需补充现场数据再训练”。
 - 所有视觉结果口径为 `vision_estimate`，与 `measured` 严格区分。
+
+## 9. 批量把视频/图片转成报告（无人机巡检）
+
+脚本：`project/scripts/video_to_inspection_report.py`
+
+```bash
+# 演示（无需模型）：生成示例报告
+python scripts/video_to_inspection_report.py --source demo.mp4 --engine demo
+
+# 真实模型（ONNX）：按 1fps 抽帧
+python scripts/video_to_inspection_report.py --source uav.mp4 --engine onnx \
+    --model models/pv_dust.onnx --sample-fps 1 --output inspection_report.json
+
+# 图片目录批量
+python scripts/video_to_inspection_report.py --source images/ --engine onnx --model models/pv_dust.onnx
+```
+
+产物是标准 `inspection_report.json`，可直接：
+- 在网页点「上传照片/报告分析」上传；或
+- 调用 `POST /api/vision/upload`（multipart，`file=report.json`）。
+
+依赖：视频抽帧需 `opencv-python-headless`，ONNX 推理需 `onnxruntime` + `Pillow`（见 `requirements-industrial.txt`）；`demo` 引擎无需任何额外依赖。
