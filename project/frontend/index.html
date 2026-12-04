@@ -577,6 +577,29 @@
   .auth-hint { font-size: 11px; color: var(--text-3); }
   .auth-form .run { margin-top: 4px; }
   .auth-user { font-size: 12px; color: var(--text-2); max-width: 180px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.vision-panel, .workorder-panel { margin-top: 12px; border-top: 1px solid var(--line); padding-top: 12px; }
+  .vision-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px; gap: 8px; }
+  .vision-head .t { font-size: 12px; font-weight: 700; color: var(--text); }
+  .vision-grid { display: grid; gap: 4px; }
+  .vzone { border-radius: 6px; padding: 6px 4px; text-align: center; color: #fff; min-height: 46px; display: flex; flex-direction: column; justify-content: center; gap: 2px; }
+  .vzone .zid { font-weight: 700; font-size: 12px; }
+  .vzone .cl { opacity: .92; font-size: 10px; }
+  .vzone.clean { background: #1b2a3f; color: var(--text-3); }
+  .vzone.light { background: #2f6f4f; }
+  .vzone.medium { background: #b07d2b; }
+  .vzone.heavy { background: #b03636; }
+  .vision-legend { display: flex; gap: 10px; font-size: 11px; color: var(--text-3); margin-top: 8px; flex-wrap: wrap; }
+  .vision-legend i { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 4px; }
+  .vision-note { font-size: 11px; color: var(--text-3); margin-top: 6px; line-height: 1.5; }
+  .wo-totals { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; margin: 8px 0; }
+  .wo-kpi { background: var(--panel-2); border: 1px solid var(--line); border-radius: 8px; padding: 6px 8px; }
+  .wo-kpi .k { font-size: 10px; color: var(--text-3); }
+  .wo-kpi .v { font-size: 14px; font-weight: 700; color: var(--gold); margin-top: 2px; }
+  .wo-card { background: var(--panel-2); border: 1px solid var(--line); border-left: 3px solid var(--gold); border-radius: 6px; padding: 8px; margin-top: 6px; font-size: 11px; }
+  .wo-card .hd { display: flex; justify-content: space-between; margin-bottom: 4px; gap: 8px; }
+  .wo-card .m { color: var(--text-2); }
+  .check-line { display: flex; align-items: center; gap: 8px; margin-top: 6px; }
+  .check-line input[type="checkbox"] { width: auto; }
 </style>
 </head>
 <body>
@@ -650,6 +673,15 @@
           <option value="live">实时接口（国内：和风天气 / 或 Open-Meteo、PVGIS）</option>
         </select>
         <div class="hint-line">演示样例使用内置数据（完全离线，最稳，评委演示建议用它）；实时接口按服务器配置取数（可配国内和风天气，无需翻墙），受网络影响。</div>
+        <label>区域参数包（切换市场）</label>
+        <select id="regionProfile">
+          <option value="">当前站点配置（默认）</option>
+          <option value="xinjiang_dust">新疆沙尘</option>
+          <option value="coastal_salt">沿海盐雾</option>
+          <option value="desert_scarcity">沙漠极度缺水</option>
+          <option value="industrial_oil">工业油污</option>
+        </select>
+        <label class="check-line"><input type="checkbox" id="useVision" checked /> 启用视觉巡检（演示样板）</label>
         <button class="run" id="run">运行决策</button>
         <div class="site" id="siteInfo">加载站点信息…</div>
       </div>
@@ -672,6 +704,8 @@
       <div class="env-summary" id="envSummary"><div class="empty">环境指标待加载</div></div>
       <div class="weather-strip" id="weatherStrip"><div class="empty">天气窗口待加载</div></div>
       <div class="verdict-evidence" id="verdictEvidence"><div class="empty">决策证据与风险待生成</div></div>
+      <div class="vision-panel" id="visionPanel"></div>
+      <div class="workorder-panel" id="workorderPanel"></div>
       <div class="data-foot" id="dataFoot"></div>
     </aside>
   </section>
@@ -1111,6 +1145,8 @@ function renderKpis(m) {
 }
 
 function renderVerdict(m) {
+  renderVision(m);
+  renderWorkOrder(m);
   const d = m.decision, e = m.economics;
   const scope = e.scope === "partial" ? '<span class="scope-tag">分区 ' + esc(e.scope_ratio) + '%</span>' : '<span class="scope-tag">全站</span>';
   $("verdict").className = "verdict " + (d.action || "hold");
@@ -1212,6 +1248,62 @@ function renderVerdict(m) {
     evChip("经济性", econOk, "净收益为正", d3.economics_ok === false ? "净收益非正" : "未知") +
     '</div>' +
     (risks.length ? '<div class="risk"><b>主要风险与限制：</b><br/>' + risks.map(esc).join('<br/>') + '</div>' : "");
+}
+
+const ZONE_CLASS_LABEL = { clean: "清洁", light: "轻度", medium: "中度", heavy: "重度" };
+
+function renderVision(m) {
+  const el = $("visionPanel");
+  if (!el) return;
+  const v = (m && m.vision) || null;
+  if (!v || !v.available) { el.innerHTML = ""; return; }
+  const grid = v.grid || { rows: 3, cols: 3 };
+  const zones = v.zones || [];
+  const cells = zones.map(z =>
+    '<div class="vzone ' + esc(z.severity_level || "clean") + '" title="' + esc(z.zone_id) + ' / 严重度 ' + esc(z.severity) + '">' +
+    '<span class="zid">' + esc(z.zone_id) + '</span>' +
+    '<span class="cl">' + esc(ZONE_CLASS_LABEL[z.severity_level] || z.severity_level || "-") + (z.dominant_class_label ? " · " + esc(z.dominant_class_label) : "") + '</span>' +
+    '</div>'
+  ).join("");
+  const simTag = v.is_simulated
+    ? '<span class="ev block">演示样例 · 非真实巡检</span>'
+    : '<span class="ev pass">真实视频解析</span>';
+  const cc = v.cross_check || {};
+  el.innerHTML =
+    '<div class="vision-head"><div class="t">视觉巡检 · 分区污染分布（' + grid.rows + '×' + grid.cols + '）</div>' + simTag + '</div>' +
+    '<div class="vision-grid" style="grid-template-columns:repeat(' + grid.cols + ',1fr)">' + cells + '</div>' +
+    '<div class="vision-legend">' +
+      '<span><i style="background:#1b2a3f"></i>清洁</span>' +
+      '<span><i style="background:#2f6f4f"></i>轻度</span>' +
+      '<span><i style="background:#b07d2b"></i>中度</span>' +
+      '<span><i style="background:#b03636"></i>重度</span>' +
+    '</div>' +
+    '<div class="vision-note">受影响面积 ' + esc(fmt1(num(v.affected_area_ratio) * 100)) + '% · 重度分区 ' + esc((v.heavy_zone_ids || []).join("、") || "无") +
+      ' · 交叉校验：' + esc(cc.conflict ? "存在数据冲突" : "与污损估算一致") + '</div>' +
+    '<div class="vision-note" style="color:var(--gold)">口径 vision_estimate（模型推理，非人工实测）' + (v.is_simulated ? "；is_simulated=true，演示样例" : "") + '</div>';
+}
+
+function renderWorkOrder(m) {
+  const el = $("workorderPanel");
+  if (!el) return;
+  const p = (m && m.method_plan) || null;
+  if (!p || !p.available) { el.innerHTML = ""; return; }
+  const t = p.totals || {};
+  const zones = p.zones_planned || [];
+  const kpi = (k, v) => '<div class="wo-kpi"><div class="k">' + esc(k) + '</div><div class="v">' + v + '</div></div>';
+  const cards = zones.map(z =>
+    '<div class="wo-card"><div class="hd"><b>' + esc(z.zone_id) + ' · ' + esc(ZONE_CLASS_LABEL[z.severity_level] || z.severity_level) + '</b><span>' + esc(z.method_label) + '</span></div>' +
+    '<div class="m">' + esc(z.dominant_class_label || "污染") + ' · 容量 ' + esc(z.zone_capacity_mw) + ' MW · 成本 ' + esc(fmt(z.method_cost)) + ' 元 · 用水 ' + esc(z.method_water_tons) + ' 吨</div></div>'
+  ).join("") || '<div class="empty">无需要清洗的分区</div>';
+  el.innerHTML =
+    '<div class="vision-head"><div class="t">分区清洗工单（' + esc(t.planned_zone_count == null ? zones.length : t.planned_zone_count) + ' 个分区）</div><span class="ev pass">model_estimate</span></div>' +
+    '<div class="wo-totals">' +
+      kpi("工单总成本", esc(fmt(t.cost)) + " 元") +
+      kpi("清洗总用水", esc(fmt(t.water_tons)) + " 吨") +
+      kpi("对比全站水洗节省", esc(fmt(t.savings_vs_full_wash)) + " 元（" + esc(t.savings_pct == null ? "--" : t.savings_pct) + "%）") +
+      kpi("预计挽回收益", t.est_recoverable_revenue == null ? "--" : esc(fmt(t.est_recoverable_revenue)) + " 元") +
+    "</div>" + cards +
+    '<div class="vision-note" style="color:var(--gold)">工单为模型估算（单价/水量来自区域 profile），需以清洗服务商合同价校准。</div>';
 }
 
 function renderAgentResult(evt) {
@@ -1568,7 +1660,9 @@ async function run() {
     days_since_clean: Math.round(num($("days").value)),
     price_per_kwh: num($("price").value),
     cleaning_cost: num($("cost").value),
-    scenario: $("scenario").value
+    scenario: $("scenario").value,
+    region_profile: $("regionProfile") && $("regionProfile").value ? $("regionProfile").value : null,
+    vision_report: $("useVision") && $("useVision").checked ? "demo" : null
   };
   state.opinions = [];
   state.metrics = null;
