@@ -1350,7 +1350,7 @@ async function uploadVisionFile(file) {
     renderVision({ vision: data.vision });
     renderWorkOrder({ method_plan: data.method_plan });
     renderVisionPreview(file, data);
-    toast(data.is_simulated ? "演示推理结果（非真实检测）" : "视觉分析完成");
+    toast(data.is_simulated ? "演示推理结果（非真实检测）——点「运行决策」生成完整协商" : "视觉分析完成——点「运行决策」生成完整九 Agent 协商");
   } catch (e) {
     toast("分析失败：无法连接后端");
   } finally {
