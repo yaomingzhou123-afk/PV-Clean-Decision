@@ -146,6 +146,16 @@ class DecisionRequest(BaseModel):
     water_budget_tons: float | None = Field(default=None, ge=0, le=1_000_000, description="可用水量上限（吨），留空=不限；设置后按单位水挽回收益优化出单")
 
 
+class IntegrationApplyRequest(BaseModel):
+    capacity_mw: float = Field(default=20, ge=0.5, le=5000, description="装机容量 MW")
+    days_since_clean: int = Field(default=20, ge=0, le=365, description="距上次清洗天数")
+    price_per_kwh: float = Field(default=0.25, ge=0.05, le=2.0, description="上网电价 元/kWh")
+    cleaning_cost: float = Field(default=4000, ge=0, le=10_000_000, description="清洗成本 元/次")
+    scenario: Literal["demo", "live"] = "demo"
+    region_profile: str | None = Field(default=None, max_length=40)
+    water_budget_tons: float | None = Field(default=None, ge=0, le=1_000_000)
+
+
 class AgentRequest(BaseModel):
     question: str = Field(min_length=1, max_length=500, description="自然语言问题")
     capacity_mw: float = Field(default=20, ge=0.5, le=5000)
@@ -342,6 +352,50 @@ async def integration_adapter_read(adapter_id: str):
         return await adapter.read()
     except AdapterError as exc:
         raise HTTPException(status_code=503, detail=str(exc))
+
+
+@app.post("/api/integration/adapters/{adapter_id}/apply", dependencies=[Depends(require_auth)])
+async def integration_adapter_apply(adapter_id: str, payload: IntegrationApplyRequest | None = None):
+    payload = payload or IntegrationApplyRequest()
+    try:
+        adapter = build_registry().get(adapter_id)
+    except AdapterError as exc:
+        raise HTTPException(status_code=503, detail=str(exc))
+    if adapter is None:
+        raise HTTPException(status_code=404, detail=f"适配器未配置：{adapter_id}")
+    try:
+        result = await adapter.read()
+    except AdapterError as exc:
+        raise HTTPException(status_code=503, detail=str(exc))
+
+    if result.get("kind") == "inspection" and isinstance(result.get("report"), dict):
+        config = load_config(payload.model_dump())
+        if config.get("scenario") == "live":
+            context = await fetch_context(
+                config["site"]["lat"],
+                config["site"]["lng"],
+                loss_pct=config["economics"].get("pvgis_loss_pct", 10.0),
+            )
+        else:
+            context = demo_context()
+        metrics = compute_metrics(config, context)
+        metrics["vision"] = build_vision_metrics(result["report"], config, metrics.get("soiling") or {})
+        metrics["method_plan"] = build_work_order(metrics, config)
+        return {
+            "applied": True,
+            "kind": "inspection",
+            "adapter_id": adapter_id,
+            "vision": metrics["vision"],
+            "method_plan": metrics["method_plan"],
+        }
+
+    return {
+        "applied": False,
+        "kind": result.get("kind", getattr(adapter, "kind", "unknown")),
+        "adapter_id": adapter_id,
+        "result": result,
+        "note": "该适配器结果已标准化返回；自动写入站点配置需要显式字段映射，避免误覆盖",
+    }
 
 
 # ---------------------------------------------------------------------------
