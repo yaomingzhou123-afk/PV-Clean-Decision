@@ -543,6 +543,40 @@
     .sim-kpis { grid-template-columns: 1fr 1fr; }
     .sim-banner-title { font-size: 13px; }
   }
+.auth-overlay {
+    position: fixed; inset: 0; z-index: 1000;
+    display: flex; align-items: center; justify-content: center; padding: 20px;
+    background: radial-gradient(900px 420px at 50% -10%, #12304f 0%, transparent 60%), rgba(4, 9, 16, .92);
+    backdrop-filter: blur(6px);
+  }
+  .auth-overlay[hidden] { display: none; }
+  .auth-card {
+    width: 100%; max-width: 380px;
+    background: linear-gradient(180deg, rgba(21,33,54,.98), rgba(13,22,38,.98));
+    border: 1px solid var(--line); border-radius: var(--r-12);
+    box-shadow: var(--shadow); padding: 26px 24px;
+  }
+  .auth-brand { font-size: 19px; font-weight: 700; letter-spacing: .4px; }
+  .auth-brand span { color: var(--gold); }
+  .auth-sub { font-size: 12px; color: var(--text-3); margin: 6px 0 18px; }
+  .auth-tabs { display: flex; gap: 6px; margin-bottom: 16px; }
+  .auth-tab {
+    flex: 1; background: transparent; color: var(--text-2); border: 1px solid var(--line);
+    border-radius: var(--r-8); padding: 8px 0; font-size: 13px; cursor: pointer;
+  }
+  .auth-tab.active { color: var(--bg); background: var(--gold); border-color: var(--gold); font-weight: 600; }
+  .auth-form { display: flex; flex-direction: column; gap: 12px; }
+  .auth-form[hidden] { display: none; }
+  .auth-form label { display: flex; flex-direction: column; gap: 6px; font-size: 12px; color: var(--text-2); }
+  .auth-form input {
+    background: var(--panel-2); border: 1px solid var(--line); border-radius: var(--r-8);
+    padding: 10px 12px; color: var(--text); font-size: 14px; outline: none;
+  }
+  .auth-form input:focus { border-color: var(--gold); }
+  .auth-error { min-height: 16px; font-size: 12px; color: var(--red); }
+  .auth-hint { font-size: 11px; color: var(--text-3); }
+  .auth-form .run { margin-top: 4px; }
+  .auth-user { font-size: 12px; color: var(--text-2); max-width: 180px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 </style>
 </head>
 <body>
@@ -557,7 +591,9 @@
       <span class="light" id="lightDecision"><i class="lamp"></i><b>决策</b><span class="ltxt">待生成</span></span>
     </div>
     <div class="top-actions">
+      <span class="auth-user" id="authUser"></span>
       <button class="ghost" id="exportBtn" disabled>导出报告</button>
+      <button class="ghost" id="logoutBtn" hidden>退出登录</button>
     </div>
   </header>
   <div class="backend-banner" id="backendBanner" hidden>
@@ -735,6 +771,29 @@
 </div>
 <div class="toast" id="toast"></div>
 
+<div class="auth-overlay" id="authOverlay" hidden>
+  <div class="auth-card">
+    <div class="auth-brand">疆光<span>·</span>清洗决策驾驶舱</div>
+    <p class="auth-sub">企业级账号登录 · JWT 会话</p>
+    <div class="auth-tabs">
+      <button class="auth-tab active" id="authTabLogin" type="button">登录</button>
+      <button class="auth-tab" id="authTabRegister" type="button">注册</button>
+    </div>
+    <div class="auth-error" id="authError"></div>
+    <form id="authLoginForm" class="auth-form">
+      <label>邮箱<input id="authEmail" type="email" required autocomplete="username" placeholder="you@company.com" /></label>
+      <label>密码<input id="authPassword" type="password" required autocomplete="current-password" placeholder="至少 8 位" /></label>
+      <button class="run" id="authLoginBtn" type="submit">登录</button>
+    </form>
+    <form id="authRegisterForm" class="auth-form" hidden>
+      <label>邮箱<input id="authRegEmail" type="email" required autocomplete="username" placeholder="you@company.com" /></label>
+      <label>密码<input id="authRegPassword" type="password" required autocomplete="new-password" placeholder="至少 8 位，含字母和数字" /></label>
+      <div class="auth-hint">密码至少 8 位，需同时包含字母和数字。</div>
+      <button class="run" id="authRegisterBtn" type="submit">注册并登录</button>
+    </form>
+  </div>
+</div>
+
 <script>
 const state = {
   config: null, session: null, metrics: null, opinions: [], inputs: {}, history: [], current: null,
@@ -768,32 +827,204 @@ function showBackendDown() {
   if (b) b.hidden = false;
 }
 
-fetch("/api/health").then(r => r.json()).then(d => {
-  setLight("lightModel", d.mode === "llm" ? "good" : "", d.mode === "llm" ? "LLM 增强" : "规则引擎");
-}).catch(() => {
-  setLight("lightModel", "bad", "离线");
-  setLight("lightData", "bad", "后端不可用");
-  showBackendDown();
-});
+/* ---------- 登录 / 注册 / JWT 会话 ---------- */
+const AUTH_TOKEN_KEY = "pv_auth_token";
+let authToken = "";
+try { authToken = localStorage.getItem(AUTH_TOKEN_KEY) || ""; } catch (e) { authToken = ""; }
 
-fetch("/api/config").then(r => r.json()).then(c => {
-  state.config = c;
-  $("cap").value = c.site.capacity_mw;
-  $("days").value = c.site.days_since_clean;
-  $("price").value = c.economics.price_per_kwh;
-  $("cost").value = c.economics.cleaning_cost;
-  $("siteInfo").innerHTML =
-    "站点 <b>" + esc(c.site.name) + "</b><br/>坐标 <b>" + esc(c.site.lat) + ", " + esc(c.site.lng) + "</b><br/>" +
-    esc(c.site.city) + "<br/>系统效率 <b>" + esc(c.economics.efficiency) + "</b> · 评估周期 <b>" + esc(c.economics.horizon_days) + " 天</b>";
-  const siteEl = $("siteName");
-  if (siteEl) siteEl.textContent = c.site.name;
-  const coordsEl = $("siteCoords");
-  if (coordsEl) coordsEl.textContent = c.site.lat + ", " + c.site.lng;
-  loadHistory();
-}).catch(() => {
-  $("siteInfo").textContent = "配置加载失败";
-  showBackendDown();
-});
+const rawFetch = window.fetch.bind(window);
+
+function setAuthToken(token) {
+  authToken = token || "";
+  try {
+    if (authToken) localStorage.setItem(AUTH_TOKEN_KEY, authToken);
+    else localStorage.removeItem(AUTH_TOKEN_KEY);
+  } catch (e) {}
+}
+
+window.fetch = (input, init = {}) => {
+  const url = typeof input === "string" ? input : (input && input.url) || "";
+  const isAuthCall = url.indexOf("/auth/") !== -1 || url.indexOf("/users/") !== -1;
+  const headers = new Headers(init.headers || (input instanceof Request ? input.headers : undefined));
+  if (authToken && !isAuthCall) headers.set("Authorization", "Bearer " + authToken);
+  return rawFetch(input, Object.assign({}, init, { headers: headers })).then(resp => {
+    if (resp.status === 401 && !isAuthCall) {
+      setAuthToken("");
+      showAuthOverlay();
+    }
+    return resp;
+  });
+};
+
+function showAuthOverlay() {
+  const overlay = $("authOverlay");
+  if (overlay) overlay.hidden = false;
+}
+function hideAuthOverlay() {
+  const overlay = $("authOverlay");
+  if (overlay) overlay.hidden = true;
+}
+function authError(msg) {
+  const el = $("authError");
+  if (el) el.textContent = msg || "";
+}
+function setAuthMode(mode) {
+  const isLogin = mode !== "register";
+  const loginForm = $("authLoginForm");
+  const regForm = $("authRegisterForm");
+  if (loginForm) loginForm.hidden = !isLogin;
+  if (regForm) regForm.hidden = isLogin;
+  const loginTab = $("authTabLogin"), regTab = $("authTabRegister");
+  if (loginTab) loginTab.classList.toggle("active", isLogin);
+  if (regTab) regTab.classList.toggle("active", !isLogin);
+  authError("");
+}
+async function submitLogin(ev) {
+  ev.preventDefault();
+  authError("");
+  const email = $("authEmail").value.trim();
+  const password = $("authPassword").value;
+  const btn = $("authLoginBtn");
+  btn.disabled = true; btn.textContent = "登录中…";
+  try {
+    const body = new URLSearchParams();
+    body.set("username", email);
+    body.set("password", password);
+    const resp = await rawFetch("/auth/jwt/login", {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: body.toString(),
+    });
+    if (!resp.ok) {
+      authError(resp.status === 400 ? "邮箱或密码错误" : "登录失败（HTTP " + resp.status + "）");
+      return;
+    }
+    const data = await resp.json();
+    setAuthToken(data.access_token);
+    await refreshSessionView();
+    hideAuthOverlay();
+    initApp();
+    toast("登录成功");
+  } catch (e) {
+    authError("无法连接后端，请确认服务已启动");
+  } finally {
+    btn.disabled = false; btn.textContent = "登录";
+  }
+}
+async function submitRegister(ev) {
+  ev.preventDefault();
+  authError("");
+  const email = $("authRegEmail").value.trim();
+  const password = $("authRegPassword").value;
+  const btn = $("authRegisterBtn");
+  btn.disabled = true; btn.textContent = "注册中…";
+  try {
+    const resp = await rawFetch("/auth/register", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ email: email, password: password }),
+    });
+    if (!resp.ok) {
+      let msg = resp.status === 422 ? "请检查邮箱格式与密码强度" : "注册失败（HTTP " + resp.status + "）";
+      if (resp.status === 400) msg = "该邮箱已注册";
+      authError(msg);
+      return;
+    }
+    const body = new URLSearchParams();
+    body.set("username", email);
+    body.set("password", password);
+    const lr = await rawFetch("/auth/jwt/login", {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: body.toString(),
+    });
+    if (!lr.ok) { setAuthMode("login"); authError("注册成功，请手动登录"); return; }
+    const data = await lr.json();
+    setAuthToken(data.access_token);
+    await refreshSessionView();
+    hideAuthOverlay();
+    initApp();
+    toast("注册成功");
+  } catch (e) {
+    authError("无法连接后端，请确认服务已启动");
+  } finally {
+    btn.disabled = false; btn.textContent = "注册并登录";
+  }
+}
+async function refreshSessionView() {
+  const label = $("authUser");
+  if (!authToken) { if (label) label.textContent = ""; return; }
+  try {
+    const resp = await rawFetch("/users/me", { headers: { "Authorization": "Bearer " + authToken } });
+    if (!resp.ok) { setAuthToken(""); showAuthOverlay(); return; }
+    const me = await resp.json();
+    if (label) label.textContent = me.email;
+    const btn = $("logoutBtn");
+    if (btn) btn.hidden = false;
+    initApp();
+  } catch (e) {
+    if (label) label.textContent = "";
+  }
+}
+function logout() {
+  setAuthToken("");
+  const btn = $("logoutBtn");
+  if (btn) btn.hidden = true;
+  const label = $("authUser");
+  if (label) label.textContent = "";
+  showAuthOverlay();
+  toast("已退出登录");
+}
+$("authTabLogin").addEventListener("click", () => setAuthMode("login"));
+$("authTabRegister").addEventListener("click", () => setAuthMode("register"));
+$("authLoginForm").addEventListener("submit", submitLogin);
+$("authRegisterForm").addEventListener("submit", submitRegister);
+$("logoutBtn").addEventListener("click", logout);
+
+function initHealth() {
+  fetch("/api/health").then(r => r.json()).then(d => {
+    setLight("lightModel", d.mode === "llm" ? "good" : "", d.mode === "llm" ? "LLM 增强" : "规则引擎");
+  }).catch(() => {
+    setLight("lightModel", "bad", "离线");
+    setLight("lightData", "bad", "后端不可用");
+    showBackendDown();
+  });
+}
+
+async function initConfig() {
+  try {
+    const resp = await fetch("/api/config");
+    if (!resp.ok) throw new Error("HTTP " + resp.status);
+    const c = await resp.json();
+    state.config = c;
+    $("cap").value = c.site.capacity_mw;
+    $("days").value = c.site.days_since_clean;
+    $("price").value = c.economics.price_per_kwh;
+    $("cost").value = c.economics.cleaning_cost;
+    $("siteInfo").innerHTML =
+      "站点 <b>" + esc(c.site.name) + "</b><br/>坐标 <b>" + esc(c.site.lat) + ", " + esc(c.site.lng) + "</b><br/>" +
+      esc(c.site.city) + "<br/>系统效率 <b>" + esc(c.economics.efficiency) + "</b> · 评估周期 <b>" + esc(c.economics.horizon_days) + " 天</b>";
+    const siteEl = $("siteName");
+    if (siteEl) siteEl.textContent = c.site.name;
+    const coordsEl = $("siteCoords");
+    if (coordsEl) coordsEl.textContent = c.site.lat + ", " + c.site.lng;
+    loadHistory();
+  } catch (e) {
+    $("siteInfo").textContent = "配置加载失败";
+    showBackendDown();
+  }
+}
+
+let appInited = false;
+function initApp() {
+  if (appInited) return;
+  appInited = true;
+  initHealth();
+  initConfig();
+}
+
+refreshSessionView();
+if (!authToken) showAuthOverlay();
 
 function qualityBadge(dq) {
   if (!dq) return { cls: "", text: "数据待加载" };

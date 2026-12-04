@@ -35,3 +35,9 @@ build/
 # 评测生成物（benchmark 运行产生，不提交）
 benchmark/report.json
 project/backend/benchmark/report.json
+
+# 认证用户数据库（本地账号数据，不提交）
+*.db
+*.db-journal
+*.db-wal
+*.db-shm

@@ -3,6 +3,7 @@ import logging
 import os
 import sys
 import time
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Literal
 
@@ -14,7 +15,7 @@ from env_loader import load_env
 
 load_env()
 
-from fastapi import FastAPI, Query, Request
+from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
@@ -32,6 +33,10 @@ from simulation_lab import calculate as calculate_simulation
 from simulation_lab import defaults_payload as simulation_defaults_payload
 from weather import demo_context, fetch_context
 
+from auth.db import create_db_and_tables
+from auth.router import router as auth_router
+from auth.users import current_optional_user
+
 ROOT = BASE_DIR.parent
 FRONTEND = ROOT / "frontend"
 
@@ -43,6 +48,12 @@ logging.basicConfig(
 )
 logger = logging.getLogger("pv.api")
 
+@asynccontextmanager
+async def lifespan(_: FastAPI):
+    await create_db_and_tables()
+    yield
+
+
 app = FastAPI(
     title="光伏电站沙尘清洗决策 Agent",
     version=APP_VERSION,
@@ -50,7 +61,20 @@ app = FastAPI(
         "疆光 · 清洗决策驾驶舱后端。"
         "所有收益与污损结果均为模型估算；demo/simulation 模式的数据为内置样例，不代表真实电站运行数据。"
     ),
+    lifespan=lifespan,
 )
+
+
+async def require_auth(user=Depends(current_optional_user)):
+    if os.getenv("AUTH_ENABLED", "1") == "0":
+        return None
+    if user is None:
+        raise HTTPException(
+            status_code=401,
+            detail="需要登录后访问",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+    return user
 
 
 # ---------------------------------------------------------------------------
@@ -84,9 +108,13 @@ async def value_error_handler(request: Request, exc: ValueError):
 @app.exception_handler(RequestValidationError)
 async def validation_error_handler(request: Request, exc: RequestValidationError):
     logger.warning("校验失败 %s %s: %s", request.method, request.url.path, exc.errors()[:3])
+    safe_errors = [
+        {key: err[key] for key in ("loc", "msg", "type") if key in err}
+        for err in exc.errors()
+    ]
     return JSONResponse(
         status_code=422,
-        content={"detail": exc.errors(), "code": "validation_error"},
+        content={"detail": safe_errors, "code": "validation_error"},
     )
 
 
@@ -211,17 +239,17 @@ def health():
     }
 
 
-@app.get("/api/config")
+@app.get("/api/config", dependencies=[Depends(require_auth)])
 def config():
     return load_config({})
 
 
-@app.get("/api/site/config")
+@app.get("/api/site/config", dependencies=[Depends(require_auth)])
 def site_config():
     return load_config({})
 
 
-@app.put("/api/site/config")
+@app.put("/api/site/config", dependencies=[Depends(require_auth)])
 def update_site_config(payload: SiteConfigUpdate):
     updates = payload.model_dump(exclude_none=True)
     if not updates:
@@ -266,7 +294,7 @@ def update_site_config(payload: SiteConfigUpdate):
     return config
 
 
-@app.get("/api/data-sources/health")
+@app.get("/api/data-sources/health", dependencies=[Depends(require_auth)])
 def data_sources_health():
     return {"sources": get_health()}
 
@@ -275,7 +303,7 @@ def data_sources_health():
 # 数据源查询接口（源失败返回 200 + ok=false + error_message，不伪装成功）
 # ---------------------------------------------------------------------------
 
-@app.get("/api/weather")
+@app.get("/api/weather", dependencies=[Depends(require_auth)])
 async def weather_query(
     lat: float = Query(default=44.01, ge=-90, le=90, description="纬度"),
     lng: float = Query(default=87.31, ge=-180, le=180, description="经度"),
@@ -291,7 +319,7 @@ async def weather_query(
     }
 
 
-@app.get("/api/air")
+@app.get("/api/air", dependencies=[Depends(require_auth)])
 async def air_query(
     lat: float = Query(default=44.01, ge=-90, le=90, description="纬度"),
     lng: float = Query(default=87.31, ge=-180, le=180, description="经度"),
@@ -307,7 +335,7 @@ async def air_query(
     }
 
 
-@app.get("/api/pv/theoretical")
+@app.get("/api/pv/theoretical", dependencies=[Depends(require_auth)])
 async def pv_theoretical_query(
     lat: float = Query(default=44.01, ge=-90, le=90, description="纬度"),
     lng: float = Query(default=87.31, ge=-180, le=180, description="经度"),
@@ -328,7 +356,7 @@ async def pv_theoretical_query(
 # 污损评估与经济性分析
 # ---------------------------------------------------------------------------
 
-@app.post("/api/soiling/estimate")
+@app.post("/api/soiling/estimate", dependencies=[Depends(require_auth)])
 def soiling_estimate(payload: SoilingEstimateRequest):
     config = load_config({})
     values = payload.model_dump(exclude_none=True)
@@ -360,7 +388,7 @@ def soiling_estimate(payload: SoilingEstimateRequest):
     }
 
 
-@app.post("/api/economics/analyze")
+@app.post("/api/economics/analyze", dependencies=[Depends(require_auth)])
 async def economics_analyze(payload: EconomicsRequest):
     overrides = payload.model_dump(exclude_none=True)
     include_sensitivity = bool(overrides.pop("include_sensitivity", False))
@@ -385,12 +413,12 @@ async def economics_analyze(payload: EconomicsRequest):
 # 模拟实验室
 # ---------------------------------------------------------------------------
 
-@app.get("/api/simulation/defaults")
+@app.get("/api/simulation/defaults", dependencies=[Depends(require_auth)])
 def simulation_defaults():
     return simulation_defaults_payload()
 
 
-@app.post("/api/simulation/calculate")
+@app.post("/api/simulation/calculate", dependencies=[Depends(require_auth)])
 def simulation_calculate(payload: SimulationRequest):
     return calculate_simulation(payload.model_dump())
 
@@ -399,7 +427,7 @@ def simulation_calculate(payload: SimulationRequest):
 # 多 Agent 主决策与 Function Calling 问答（NDJSON 流式输出）
 # ---------------------------------------------------------------------------
 
-@app.post("/api/decide/stream")
+@app.post("/api/decide/stream", dependencies=[Depends(require_auth)])
 async def decide_stream(payload: DecisionRequest):
     overrides = payload.model_dump()
 
@@ -414,7 +442,7 @@ async def decide_stream(payload: DecisionRequest):
     )
 
 
-@app.post("/api/agent/stream")
+@app.post("/api/agent/stream", dependencies=[Depends(require_auth)])
 async def agent_stream(payload: AgentRequest):
     overrides = payload.model_dump()
     question = overrides.pop("question")
@@ -434,6 +462,8 @@ async def agent_stream(payload: AgentRequest):
 def index():
     return FileResponse(FRONTEND / "index.html")
 
+
+app.include_router(auth_router)
 
 app.mount("/static", StaticFiles(directory=FRONTEND), name="static")
 
