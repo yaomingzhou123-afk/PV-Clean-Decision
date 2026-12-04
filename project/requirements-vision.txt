@@ -1,0 +1,5 @@
+# 可选：接真实视觉模型时安装（CPU 推理）
+# 用法：pip install -r requirements-vision.txt
+onnxruntime==1.20.1
+Pillow>=10.0
+numpy

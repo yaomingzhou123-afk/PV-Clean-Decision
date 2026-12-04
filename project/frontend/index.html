@@ -600,6 +600,13 @@
   .wo-card .m { color: var(--text-2); }
   .check-line { display: flex; align-items: center; gap: 8px; margin-top: 6px; }
   .check-line input[type="checkbox"] { width: auto; }
+  .vision-upload { margin-top: 8px; }
+  .vision-upload .ghost { width: 100%; }
+  .vision-preview { margin-top: 8px; }
+  .vision-preview-wrap { position: relative; border: 1px solid var(--line); border-radius: 8px; overflow: hidden; background: #0b1526; }
+  .vision-preview-wrap img { display: block; width: 100%; height: auto; }
+  .vision-preview-wrap canvas { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
+  .vision-preview-meta { font-size: 11px; color: var(--text-3); margin-top: 6px; }
 </style>
 </head>
 <body>
@@ -682,6 +689,11 @@
           <option value="industrial_oil">工业油污</option>
         </select>
         <label class="check-line"><input type="checkbox" id="useVision" checked /> 启用视觉巡检（演示样板）</label>
+        <div class="vision-upload">
+          <input type="file" id="visionFile" accept="image/*,.json" hidden />
+          <button class="ghost" id="visionUploadBtn" type="button">上传照片/报告分析</button>
+        </div>
+        <div class="vision-preview" id="visionPreview"></div>
         <button class="run" id="run">运行决策</button>
         <div class="site" id="siteInfo">加载站点信息…</div>
       </div>
@@ -1305,6 +1317,82 @@ function renderWorkOrder(m) {
     "</div>" + cards +
     '<div class="vision-note" style="color:var(--gold)">工单为模型估算（单价/水量来自区域 profile），需以清洗服务商合同价校准。</div>';
 }
+
+async function uploadVisionFile(file) {
+  if (!file) return;
+  const btn = $("visionUploadBtn");
+  btn.disabled = true; btn.textContent = "分析中…";
+  const fd = new FormData();
+  fd.append("file", file);
+  fd.append("capacity_mw", $("cap").value);
+  fd.append("days_since_clean", $("days").value);
+  fd.append("price_per_kwh", $("price").value);
+  fd.append("cleaning_cost", $("cost").value);
+  fd.append("scenario", $("scenario").value);
+  if ($("regionProfile") && $("regionProfile").value) fd.append("region_profile", $("regionProfile").value);
+  try {
+    const resp = await fetch("/api/vision/upload", { method: "POST", body: fd });
+    if (!resp.ok) {
+      let msg = "HTTP " + resp.status;
+      try { const e = await resp.json(); if (e.detail) msg = e.detail; } catch (err) {}
+      toast("分析失败：" + msg);
+      return;
+    }
+    const data = await resp.json();
+    renderVision({ vision: data.vision });
+    renderWorkOrder({ method_plan: data.method_plan });
+    renderVisionPreview(file, data);
+    toast(data.is_simulated ? "演示推理结果（非真实检测）" : "视觉分析完成");
+  } catch (e) {
+    toast("分析失败：无法连接后端");
+  } finally {
+    btn.disabled = false; btn.textContent = "上传照片/报告分析";
+  }
+}
+
+function renderVisionPreview(file, data) {
+  const box = $("visionPreview");
+  if (!box) return;
+  const dets = data.detections || [];
+  const isImage = file && /^image\//.test(file.type);
+  if (!isImage) {
+    box.innerHTML = '<div class="vision-preview-meta">已解析报告：' + esc(file ? file.name : "报告") + " · 检测点 " + dets.length + " 个</div>";
+    return;
+  }
+  const url = URL.createObjectURL(file);
+  const w = data.image_width || 1280, h = data.image_height || 720;
+  box.innerHTML =
+    '<div class="vision-preview-wrap"><img id="visionPreviewImg" src="' + url + '" alt="现场巡检照片"/><canvas id="visionPreviewCanvas" width="' + w + '" height="' + h + '"></canvas></div>' +
+    '<div class="vision-preview-meta">' + (data.is_simulated ? "演示推理（非真实检测）" : "模型推理") + " · 检测点 " + dets.length + " 个</div>";
+  const img = $("visionPreviewImg");
+  img.onload = () => {
+    const cv = $("visionPreviewCanvas");
+    if (!cv) return;
+    const ctx = cv.getContext("2d");
+    ctx.clearRect(0, 0, w, h);
+    ctx.lineWidth = Math.max(2, Math.round(w / 400));
+    dets.forEach(d => {
+      const xyxy = d.xyxy || [];
+      if (xyxy.length < 4) return;
+      ctx.strokeStyle = "#F5B544";
+      ctx.strokeRect(xyxy[0], xyxy[1], xyxy[2] - xyxy[0], xyxy[3] - xyxy[1]);
+      const label = (d.class || "?") + " " + Math.round((d.confidence || 0) * 100) + "%";
+      ctx.font = Math.max(12, Math.round(w / 60)) + "px sans-serif";
+      const tw = ctx.measureText(label).width;
+      ctx.fillStyle = "rgba(15,27,51,.88)";
+      ctx.fillRect(xyxy[0], Math.max(0, xyxy[1] - 20), tw + 8, 20);
+      ctx.fillStyle = "#F5B544";
+      ctx.fillText(label, xyxy[0] + 4, Math.max(13, xyxy[1] - 6));
+    });
+  };
+}
+
+$("visionUploadBtn").addEventListener("click", () => $("visionFile").click());
+$("visionFile").addEventListener("change", ev => {
+  const file = ev.target.files && ev.target.files[0];
+  if (file) uploadVisionFile(file);
+  ev.target.value = "";
+});
 
 function renderAgentResult(evt) {
   const r = evt.result || {};

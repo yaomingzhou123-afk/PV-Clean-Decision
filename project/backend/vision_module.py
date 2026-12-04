@@ -280,3 +280,120 @@ def attach_vision(metrics: dict, config: dict, report_ref: str | None) -> dict:
             "reason": f"清洗工单生成失败：{type(e).__name__}: {e}",
         }
     return metrics
+
+
+def _normalize_class(raw) -> str | None:
+    key = str(raw or "").strip().lower().replace("-", "_").replace(" ", "_")
+    return key if key in _CLASS_WEIGHTS else None
+
+
+def parse_image_detections(
+    detections: list,
+    image_width: int,
+    image_height: int,
+    grid_rows: int = DEFAULT_GRID_ROWS,
+    grid_cols: int = DEFAULT_GRID_COLS,
+) -> dict:
+    """单张图片检测框 → 子阵网格分布（y→行、x→列，确定性聚合）。
+
+    与 parse_report 的差别：视频用帧序号映射行分区，单图用检测框中心 y 坐标映射行。
+    """
+    width = max(int(image_width or DEFAULT_VIDEO_WIDTH), 1)
+    height = max(int(image_height or DEFAULT_VIDEO_HEIGHT), 1)
+    zone_counts = {(r, c): {} for r in range(grid_rows) for c in range(grid_cols)}
+    mapped = 0
+    for d in detections or []:
+        cls = _normalize_class(d.get("class"))
+        if cls is None:
+            continue
+        xyxy = d.get("xyxy") or []
+        if len(xyxy) >= 4:
+            cx = (float(xyxy[0]) + float(xyxy[2])) / 2
+            cy = (float(xyxy[1]) + float(xyxy[3])) / 2
+        else:
+            cx, cy = width / 2, height / 2
+        col = min(grid_cols - 1, max(0, int(cx / width * grid_cols)))
+        row = min(grid_rows - 1, max(0, int(cy / height * grid_rows)))
+        bucket = zone_counts[(row, col)]
+        bucket[cls] = bucket.get(cls, 0) + 1
+        mapped += 1
+
+    weighted = {}
+    for key, counts in zone_counts.items():
+        weighted[key] = sum(n * _CLASS_WEIGHTS.get(c, 1.0) for c, n in counts.items())
+    max_weighted = max(weighted.values()) if weighted else 0
+
+    zones = []
+    for r in range(grid_rows):
+        for c in range(grid_cols):
+            counts = zone_counts[(r, c)]
+            score = round(weighted[(r, c)] / max_weighted, 3) if max_weighted > 0 else 0.0
+            dominant = max(counts, key=counts.get) if counts else None
+            zones.append({
+                "zone_id": f"Z{r}{c}",
+                "row": r,
+                "col": c,
+                "area_ratio": round(1.0 / (grid_rows * grid_cols), 6),
+                "class_counts": dict(sorted(counts.items())),
+                "dominant_class": dominant,
+                "dominant_class_label": _CLASS_LABELS.get(dominant, "") if dominant else "",
+                "weighted_count": round(weighted[(r, c)], 1),
+                "severity": score,
+                "severity_level": _severity_level(score),
+            })
+
+    per_class = {}
+    for z in zones:
+        for cls, n in z["class_counts"].items():
+            per_class[cls] = per_class.get(cls, 0) + n
+    affected_ratio = round(sum(z["area_ratio"] for z in zones if z["severity_level"] != "clean"), 4)
+    return {
+        "grid": {"rows": grid_rows, "cols": grid_cols, "mapping": "box_center_y_row + box_center_x_col"},
+        "zones": zones,
+        "mapped_detections": mapped,
+        "total_detections": sum(per_class.values()),
+        "per_class": dict(sorted(per_class.items())),
+        "affected_area_ratio": affected_ratio,
+        "heavy_zone_ids": [z["zone_id"] for z in zones if z["severity_level"] == "heavy"],
+        "mean_severity": round(sum(z["severity"] for z in zones) / len(zones), 3) if zones else 0.0,
+        "class_weights": dict(_CLASS_WEIGHTS),
+        "assumptions": [
+            "单图分区为演示口径：检测框中心 x→列分区、y→行分区，非 GPS 定位的真实子阵坐标",
+            "严重度为加权检测数的归一化值（鸟粪 2.0/结垢 1.5/浮尘 1.0），权重为经验假设，待实测校准",
+            f"网格均匀划分（每分区面积占比 1/{grid_rows * grid_cols}），未计入实际子阵容量差异",
+        ],
+    }
+
+
+def build_vision_from_image(
+    detections: list,
+    image_width: int,
+    image_height: int,
+    config: dict,
+    soiling: dict,
+    *,
+    is_simulated: bool = False,
+    model_name: str | None = None,
+    source_name: str | None = None,
+    grid_rows: int = DEFAULT_GRID_ROWS,
+    grid_cols: int = DEFAULT_GRID_COLS,
+) -> dict:
+    """单图推理结果 → metrics["vision"] 数据块（供上传接口使用）。"""
+    parsed = parse_image_detections(detections, image_width, image_height, grid_rows, grid_cols)
+    cross = cross_check_soiling(parsed, soiling or {}, config)
+    return {
+        "available": True,
+        "source": "uploaded_image_vision",
+        "report_video": source_name,
+        "report_model": model_name,
+        "estimate_type": "vision_estimate",
+        "is_simulated": bool(is_simulated),
+        "analyzed_at": _now(),
+        **parsed,
+        "cross_check": cross,
+        "limitations": [
+            "视觉检测为模型推理结果（vision_estimate），非人工核验的实测污染清单",
+            "单图分区为演示口径（检测框中心位置），未接入无人机 GPS 航迹的真实子阵坐标",
+            "严重度权重（鸟粪 2.0/结垢 1.5/浮尘 1.0）为经验假设，待清洗前后发电数据反演校准",
+        ],
+    }

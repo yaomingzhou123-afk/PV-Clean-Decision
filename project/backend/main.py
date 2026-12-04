@@ -15,7 +15,7 @@ from env_loader import load_env
 
 load_env()
 
-from fastapi import Depends, FastAPI, HTTPException, Query, Request
+from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
@@ -28,6 +28,9 @@ from data_sources.open_meteo_air import get_air
 from data_sources.open_meteo_forecast import get_forecast
 from data_sources.pvgis_source import get_pvgis
 from orchestrator import CONFIG_PATH, load_config, stream_decision
+from method_model import build_work_order
+from vision_infer import VisionInferError, infer_image
+from vision_module import build_vision_from_image, build_vision_metrics
 from pv_model import compute_metrics, estimate_soiling, validate_config
 from simulation_lab import calculate as calculate_simulation
 from simulation_lab import defaults_payload as simulation_defaults_payload
@@ -421,6 +424,90 @@ def simulation_defaults():
 @app.post("/api/simulation/calculate", dependencies=[Depends(require_auth)])
 def simulation_calculate(payload: SimulationRequest):
     return calculate_simulation(payload.model_dump())
+
+
+# ---------------------------------------------------------------------------
+# 视觉巡检上传：现场照片（推理）或 inspection_report.json（解析）
+# ---------------------------------------------------------------------------
+
+@app.post("/api/vision/upload", dependencies=[Depends(require_auth)])
+async def vision_upload(
+    file: UploadFile = File(...),
+    capacity_mw: float = Form(20),
+    days_since_clean: int = Form(20),
+    price_per_kwh: float = Form(0.25),
+    cleaning_cost: float = Form(4000),
+    scenario: str = Form("demo"),
+    region_profile: str = Form(""),
+    grid_rows: int = Form(3),
+    grid_cols: int = Form(3),
+):
+    raw = await file.read()
+    if not raw:
+        raise HTTPException(status_code=400, detail="上传文件为空")
+    if not (1 <= grid_rows <= 6 and 1 <= grid_cols <= 6):
+        raise HTTPException(status_code=400, detail="分区网格需在 1–6 之间")
+
+    overrides = {
+        "capacity_mw": capacity_mw,
+        "days_since_clean": int(days_since_clean),
+        "price_per_kwh": price_per_kwh,
+        "cleaning_cost": cleaning_cost,
+        "scenario": scenario if scenario in ("demo", "live") else "demo",
+    }
+    if region_profile:
+        overrides["region_profile"] = region_profile
+
+    config = load_config(overrides)
+    if config.get("scenario") == "live":
+        context = await fetch_context(
+            config["site"]["lat"],
+            config["site"]["lng"],
+            loss_pct=config["economics"].get("pvgis_loss_pct", 10.0),
+        )
+    else:
+        context = demo_context()
+    metrics = compute_metrics(config, context)
+
+    filename = (file.filename or "").lower()
+    content_type = (file.content_type or "").lower()
+    is_json = filename.endswith(".json") or content_type in ("application/json", "text/json")
+    inferred = None
+    if is_json:
+        try:
+            report = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise HTTPException(status_code=400, detail=f"报告 JSON 解析失败：{exc}")
+        metrics["vision"] = build_vision_metrics(report, config, metrics.get("soiling") or {})
+        kind = "report"
+    else:
+        try:
+            inferred = infer_image(raw)
+        except VisionInferError as exc:
+            raise HTTPException(status_code=503, detail=str(exc))
+        metrics["vision"] = build_vision_from_image(
+            inferred.get("detections") or [],
+            inferred.get("image_width") or 1280,
+            inferred.get("image_height") or 720,
+            config,
+            metrics.get("soiling") or {},
+            is_simulated=bool(inferred.get("is_simulated")),
+            model_name=inferred.get("model"),
+            source_name=file.filename,
+            grid_rows=grid_rows,
+            grid_cols=grid_cols,
+        )
+        kind = "image"
+    metrics["method_plan"] = build_work_order(metrics, config)
+    return {
+        "input_kind": kind,
+        "vision": metrics["vision"],
+        "method_plan": metrics["method_plan"],
+        "detections": (inferred or {}).get("detections") or [],
+        "image_width": (inferred or {}).get("image_width"),
+        "image_height": (inferred or {}).get("image_height"),
+        "is_simulated": bool((inferred or {}).get("is_simulated")),
+    }
 
 
 # ---------------------------------------------------------------------------
