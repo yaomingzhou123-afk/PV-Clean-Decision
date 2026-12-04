@@ -1,0 +1,52 @@
+{
+  "adapters": [
+    {
+      "id": "pm10-gateway",
+      "type": "rest_sensor",
+      "enabled": false,
+      "url": "http://gateway.local/api/pm10",
+      "sensor_type": "pm10",
+      "value_path": "data.value",
+      "unit": "ug/m3",
+      "latitude": 44.01,
+      "longitude": 87.31
+    },
+    {
+      "id": "irradiance-opcua",
+      "type": "opcua_sensor",
+      "enabled": false,
+      "endpoint": "opc.tcp://gateway.local:4840",
+      "nodes": {"gti": "ns=2;s=GTI"}
+    },
+    {
+      "id": "inverter-modbus",
+      "type": "modbus_sensor",
+      "enabled": false,
+      "host": "gateway.local",
+      "port": 502,
+      "unit": 1,
+      "registers": {"power_kw": 40001}
+    },
+    {
+      "id": "mqtt-weather",
+      "type": "mqtt_sensor",
+      "enabled": false,
+      "broker": "gateway.local",
+      "topic": "pv/weather/#"
+    },
+    {
+      "id": "uav-rtsp",
+      "type": "rtsp_video",
+      "enabled": false,
+      "rtsp_url": "rtsp://camera.local/uav",
+      "sample_fps": 1
+    },
+    {
+      "id": "drone-cloud",
+      "type": "drone_platform",
+      "enabled": false,
+      "report_url": "https://inspection.example.com/api/report/latest",
+      "token_env": "DRONE_API_TOKEN"
+    }
+  ]
+}

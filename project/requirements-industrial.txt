@@ -1,0 +1,6 @@
+# 可选：对接企业传感器/无人机视频时安装（按需）
+# 用法：pip install -r requirements-industrial.txt
+pymodbus>=3.6
+asyncua>=1.0
+paho-mqtt>=2.0
+opencv-python-headless>=4.9

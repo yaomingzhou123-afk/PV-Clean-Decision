@@ -27,6 +27,7 @@ from data_sources.health import get_health
 from data_sources.open_meteo_air import get_air
 from data_sources.open_meteo_forecast import get_forecast
 from data_sources.pvgis_source import get_pvgis
+from data_sources.industrial import AdapterError, build_registry
 from orchestrator import CONFIG_PATH, load_config, stream_decision
 from method_model import build_work_order
 from vision_infer import VisionInferError, infer_image
@@ -301,6 +302,46 @@ def update_site_config(payload: SiteConfigUpdate):
 @app.get("/api/data-sources/health", dependencies=[Depends(require_auth)])
 def data_sources_health():
     return {"sources": get_health()}
+
+
+@app.get("/api/integration/adapters", dependencies=[Depends(require_auth)])
+def integration_adapters():
+    try:
+        registry = build_registry()
+    except AdapterError as exc:
+        raise HTTPException(status_code=503, detail=str(exc))
+    return {
+        "adapters": registry.list(),
+        "note": "只读工业适配层：传感器（Modbus/OPC-UA/MQTT/REST）、视频（RTSP）、巡检平台（HTTP）。未配置时不连接任何硬件。",
+    }
+
+
+@app.get("/api/integration/adapters/{adapter_id}/health", dependencies=[Depends(require_auth)])
+async def integration_adapter_health(adapter_id: str):
+    try:
+        adapter = build_registry().get(adapter_id)
+    except AdapterError as exc:
+        raise HTTPException(status_code=503, detail=str(exc))
+    if adapter is None:
+        raise HTTPException(status_code=404, detail=f"适配器未配置：{adapter_id}")
+    try:
+        return await adapter.healthcheck()
+    except AdapterError as exc:
+        raise HTTPException(status_code=503, detail=str(exc))
+
+
+@app.post("/api/integration/adapters/{adapter_id}/read", dependencies=[Depends(require_auth)])
+async def integration_adapter_read(adapter_id: str):
+    try:
+        adapter = build_registry().get(adapter_id)
+    except AdapterError as exc:
+        raise HTTPException(status_code=503, detail=str(exc))
+    if adapter is None:
+        raise HTTPException(status_code=404, detail=f"适配器未配置：{adapter_id}")
+    try:
+        return await adapter.read()
+    except AdapterError as exc:
+        raise HTTPException(status_code=503, detail=str(exc))
 
 
 # ---------------------------------------------------------------------------
